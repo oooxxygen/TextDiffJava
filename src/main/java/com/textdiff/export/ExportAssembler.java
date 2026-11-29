@@ -96,11 +96,11 @@ public final class ExportAssembler {
         return streamCsv(dir, base(job), "_差异.csv", job, filter,
                 new PartedRowWriter() {
                     @Override public void header(java.io.BufferedWriter w) throws java.io.IOException {
-                        CsvExporter.writeDiffRecHeader(w);
+                        CsvExporter.writeDiffRecHeader(w, cfg.condEnabled());
                     }
                     @Override public boolean row(java.io.BufferedWriter w, RowDiff r) throws java.io.IOException {
                         return CsvExporter.writeDiffRecRow(w, r, cfg.columnNames, dyn, monitor,
-                                cfg.sourceA, cfg.sourceB);
+                                cfg.sourceA, cfg.sourceB, cfg.condEnabled());
                     }
                 });
     }
@@ -132,10 +132,10 @@ public final class ExportAssembler {
         return streamCsv(dir, base(job), "_仅差异栏位.csv", job, filter,
                 new PartedRowWriter() {
                     @Override public void header(java.io.BufferedWriter w) throws java.io.IOException {
-                        CsvExporter.writeDiffHeader(w, cfg.sourceA, cfg.sourceB);
+                        CsvExporter.writeDiffHeader(w, cfg.sourceA, cfg.sourceB, cfg.condEnabled());
                     }
                     @Override public boolean row(java.io.BufferedWriter w, RowDiff r) throws java.io.IOException {
-                        return CsvExporter.writeDiffRow(w, r, names, dyn);
+                        return CsvExporter.writeDiffRow(w, r, names, dyn, cfg.condEnabled());
                     }
                 });
     }

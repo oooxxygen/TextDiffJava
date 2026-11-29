@@ -68,6 +68,7 @@ final class ApiViews {
         String[] src = srcNamesOf(job.configLine);
         config.put("source_a", src[0]);
         config.put("source_b", src[1]);
+        config.put("cond_enabled", cfg.condEnabled());
         m.put("config", config);
 
         if (job.diffCount >= 0) {
@@ -274,6 +275,10 @@ final class ApiViews {
         if (meta != null && meta.dynWarnings != null && !meta.dynWarnings.isEmpty()) {
             m.put("dyn_warnings", meta.dynWarnings);
         }
+        // 条件对比分组统计（顺序 = 条件组配置顺序，末项为默认兜底组；徽章 CONDn 按下标 1 对应）
+        if (meta != null && meta.condGroups != null && !meta.condGroups.isEmpty()) {
+            m.put("cond_groups", meta.condGroups);
+        }
         resp.put("meta", m);
 
         if (summary != null) {
@@ -308,6 +313,7 @@ final class ApiViews {
             if (r.aRaw != null) m.put("a_raw", r.aRaw);
             if (r.bRaw != null) m.put("b_raw", r.bRaw);
             if (r.dyn != null && !r.dyn.isEmpty()) m.put("dyn", r.dyn);
+            if (r.cond >= 0) m.put("cond", r.cond);
             out.add(m);
         }
         return out;

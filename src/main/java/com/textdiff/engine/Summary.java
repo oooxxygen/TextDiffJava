@@ -25,6 +25,15 @@ public final class Summary {
     public Map<Integer, Long> diffColFreq = new LinkedHashMap<>();
     /** CTIS 动态栏位虚拟子列注册表（首见顺序；可空 = 非 CTIS 展开作业）。 */
     public List<DynExpand.Desc> dynCols;
+    /**
+     * 条件对比分组统计（仅开启条件对比的作业非空；顺序 = 条件组配置顺序，末项为默认兜底组）。
+     * aRows = 路由进组的 A 侧行数；bRows = 路由进组的 B 侧行数（含仅 B）。
+     */
+    public List<CondStat> condStats = new ArrayList<>();
+
+    /** 条件组统计条目：组名（可空，展示层回退 CONDn）+ 行数/结果分布。 */
+    public record CondStat(String name, long aRows, long bRows, long equal, long diff,
+                           long onlyA, long onlyB) {}
     /** trailer 关键字段一致性: {key -> TrailerField}。 */
     public Map<String, TrailerField> trailerFields = new LinkedHashMap<>();
     public Boolean recnumCheckA;  // null = 无 RecNum

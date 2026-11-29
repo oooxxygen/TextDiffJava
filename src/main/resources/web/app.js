@@ -525,7 +525,7 @@ const SeqField = {
 
 /* ---------- 记录行组件 ---------- */
 const RecordRow = {
-  props: ["row", "skipSet", "columnNames", "sourceA", "sourceB", "forceOpen", "forceCollapse", "defaultOpen", "note", "supportsNote", "dynCols", "monitorMap"],
+  props: ["row", "skipSet", "columnNames", "sourceA", "sourceB", "forceOpen", "forceCollapse", "defaultOpen", "note", "supportsNote", "dynCols", "monitorMap", "condTips"],
   emits: ["save-note"],
   setup(props, { emit }) {
     const localOpen = ref(!!props.defaultOpen);
@@ -593,6 +593,17 @@ const RecordRow = {
 
     const diffSet = computed(() => new Set(props.row.diff_cols || []));
 
+    // ---- 条件对比徽章（CONDn / 默认）：作业开启条件对比（condTips 非空）时每行展示 ----
+    // row.cond = 0-based 组号（API 仅条件组行携带）；缺省 = 默认兜底组（tooltip 取末位）
+    const condBadge = computed(() =>
+      (props.condTips || []).length ? (props.row.cond !== undefined && props.row.cond !== null
+        ? "COND" + (props.row.cond + 1) : "默认") : null);
+    const condTip = computed(() => {
+      if (!condBadge.value) return "";
+      const tips = props.condTips || [];
+      return tips[props.row.cond !== undefined && props.row.cond !== null ? props.row.cond : tips.length - 1] || "";
+    });
+
     const present = computed(() => props.row.a_cols || props.row.b_cols || []);
     const maxLen = computed(() => Math.max(
       (props.row.a_cols || []).length, (props.row.b_cols || []).length, present.value.length
@@ -633,6 +644,7 @@ const RecordRow = {
     const hasNames = computed(() => Array.isArray(props.columnNames) && props.columnNames.some(n => n));
     return { isOpen, toggle, rootRef, sideCols, lineClass, cellSegs, maxLen, colName, gridFieldName, hasNames,
              isDynCol, dynSubs, dynSegs, dynSubLabel, dynTitle, dynDiffOf, diffColLabel,
+             condBadge, condTip,
              noteEditing, noteDraft, hasNote, openNote, cancel, saveNote, delNote };
   },
   template: `
@@ -641,6 +653,7 @@ const RecordRow = {
       <span class="caret">▶</span>
       <span class="key">{{ keyText(row.key) }}</span>
       <span class="tag" :class="row.status">{{ statusLabel(row.status) }}</span>
+      <span v-if="condBadge" class="tag cond-badge" :title="condTip">{{ condBadge }}</span>
       <span class="meta" v-if="row.diff_cols && row.diff_cols.length">差异列: {{ row.diff_cols.map(diffColLabel).join(', ') }}</span>
       <span class="rec-fill"></span>
       <button v-if="supportsNote" class="note-mark" :class="{ has: hasNote }" @click.stop="openNote"
@@ -718,7 +731,7 @@ const ZonePanel = {
   components: { RecordRow },
   props: ["jobId", "zone", "label", "total", "skipSet", "columnNames", "sourceA", "sourceB",
           "openByDefault", "recordsOpen", "pageSize", "exportUrl", "exportLabel", "dynCols",
-          "supportsNote", "notes", "noteCount", "extQuery", "extQueryNonce", "notesNonce", "monitorMap", "extraExports"],
+          "supportsNote", "notes", "noteCount", "extQuery", "extQueryNonce", "notesNonce", "monitorMap", "extraExports", "condTips"],
   emits: ["save-note"],
   setup(props, { emit }) {
     const open = ref(!!props.openByDefault);
@@ -841,7 +854,7 @@ const ZonePanel = {
       <RecordRow v-for="(r, idx) in rows" :key="idx" :row="r" :skip-set="skipSet" :column-names="columnNames"
                  :source-a="sourceA" :source-b="sourceB" :force-open="allOpen" :force-collapse="collapseNonce"
                  :default-open="recordsOpen" :supports-note="supportsNote" :note="noteOf(r.key)" :dyn-cols="dynCols"
-                 :monitor-map="monitorMap" @save-note="onSaveNote" />
+                 :monitor-map="monitorMap" :cond-tips="condTips" :cond-tips="condTips" @save-note="onSaveNote" />
       <div class="load-more" v-if="loading">
         <span class="muted">加载中…</span>
       </div>
@@ -1193,6 +1206,7 @@ const ConfigPanel = {
       encoding_a: "auto", encoding_b: "auto",
       source_a: "A", source_b: "B",
       key_seq: "", omit_seq: "", pri_seq: "", replace_rules_text: "",
+      cond_groups: [],
     });
     // 可被“同步最新配置”覆盖，故用 ref（而非只读 computed）
     const columnNames = ref((props.meta.config || {}).column_names || []);
@@ -1218,6 +1232,8 @@ const ConfigPanel = {
       form.pri_seq = c.pri_seq || "";
       form.addmod = c.addmod || "";
       form.replace_rules_text = rrToText(c.replace_rules);
+      form.cond_groups = (c.cond_defs || []).map(g => ({ name: g.name || "", cond: g.cond || "",
+        key_seq: g.key_seq || "", omit_seq: g.omit_seq || "", ignore_seq: g.ignore_seq || "" }));
       columnNames.value = c.column_names || [];
     }
     loadFromMeta();
@@ -1265,6 +1281,13 @@ const ConfigPanel = {
         target: resolveTarget(),
         // 透传列名，确保重跑结果与正常发起一致地显示列名（保存时同步重编码 COLS）
         column_names: columnNames.value && columnNames.value.length ? columnNames.value : null,
+        // 条件对比组（显式携带；重跑/保存均保留；仅下发非空条件行）
+        cond_groups: (form.cond_groups || [])
+            .filter(g => (g.cond || "").trim()).map(g => ({
+              name: (g.name || "").trim(), cond: g.cond.trim(),
+              key_seq: (g.key_seq || "").trim() || null,
+              omit_seq: (g.omit_seq || "").trim() || null,
+              ignore_seq: (g.ignore_seq || "").trim() || null })),
       };
       if (form.replace_rules_text.trim()) {
         try { body.replace_rules = JSON.parse(form.replace_rules_text); }
@@ -1319,6 +1342,8 @@ const ConfigPanel = {
         form.key_seq = seqToStr(c.key_columns);
         form.omit_seq = seqToStr(c.omit_columns);
         form.replace_rules_text = rrToText(c.replace_rules);
+        form.cond_groups = (c.cond_defs || []).map(g => ({ name: g.name || "", cond: g.cond || "",
+          key_seq: g.key_seq || "", omit_seq: g.omit_seq || "", ignore_seq: g.ignore_seq || "" }));
         columnNames.value = c.column_names || columnNames.value;
         editing.value = true;
         toast.value = "已同步最新配置（来源 " + (c._source || "配置库") + "），确认后点「修改并重新执行」";
@@ -1341,7 +1366,17 @@ const ConfigPanel = {
       finally { busy.value = false; }
     }
 
+    // 条件对比组编辑（增删/上下移；顺序 = 路由优先级）
+    function addCondGroup() { form.cond_groups.push({ name: "", cond: "", key_seq: "", omit_seq: "", ignore_seq: "" }); }
+    function delCondGroup(i) { form.cond_groups.splice(i, 1); }
+    function moveCondGroup(i, d) {
+      const j = i + d;
+      if (j < 0 || j >= form.cond_groups.length) return;
+      [form.cond_groups[i], form.cond_groups[j]] = [form.cond_groups[j], form.cond_groups[i]];
+    }
+
     return { editing, busy, err, form, columnNames, toast, confTarget, confFiles, cfgLock,
+             addCondGroup, delCondGroup, moveCondGroup,
              startEdit, cancel, rerun, rerunNicknames, saveConfig, syncLatest };
   },
   template: `
@@ -1402,6 +1437,28 @@ const ConfigPanel = {
         <label>按列正则替换（JSON，列 1-based）</label>
         <textarea v-model="form.replace_rules_text" rows="2" :readonly="!editing" placeholder="（无）"></textarea>
       </div>
+      <!-- 条件对比组（[] 段）：行按条件首中路由，组内 KEY/OMIT/IGN 覆盖顶层令牌；未命中走顶层默认规则 -->
+      <div class="cond-groups-editor" style="margin-top:12px;">
+        <div class="cge-head"><b>条件对比组</b>
+          <button v-if="editing" class="mini-btn" @click="addCondGroup">＋ 添加条件组</button>
+          <span class="hint" style="margin-left:8px;">按顺序首中生效；组内 KEY/OMIT/IGN 留空 = 继承上方顶层令牌；未命中任何条件的行走顶层默认规则</span>
+        </div>
+        <div class="cge-row" v-for="(g, gi) in form.cond_groups" :key="gi">
+          <span class="cge-badge">{{ 'COND' + (gi + 1) }}</span>
+          <input class="cge-name" v-model="g.name" :readonly="!editing" placeholder="组名（可空）" />
+          <input class="cge-cond mono" v-model="g.cond" :readonly="!editing" placeholder="条件，如 5<3 或 5=1/2/3,7=A*" />
+          <input class="cge-seq mono" v-model="g.key_seq" :readonly="!editing" placeholder="KEY 如 3/5/7" />
+          <input class="cge-seq mono" v-model="g.omit_seq" :readonly="!editing" placeholder="OMIT" />
+          <input class="cge-seq mono" v-model="g.ignore_seq" :readonly="!editing" placeholder="IGN" />
+          <template v-if="editing">
+            <button class="mini-btn" @click="moveCondGroup(gi, -1)" :disabled="gi === 0">↑</button>
+            <button class="mini-btn" @click="moveCondGroup(gi, 1)" :disabled="gi === form.cond_groups.length - 1">↓</button>
+            <button class="mini-btn danger" @click="delCondGroup(gi)">删除</button>
+          </template>
+        </div>
+        <p class="hint" v-if="!form.cond_groups.length" style="margin:4px 0 0;">
+          未配置条件组 = 全部行走上方顶层规则（与现有行为一致）。</p>
+      </div>
       <div class="error-box" v-if="err" style="margin-top:12px;">{{ err }}</div>
       <div v-if="toast" style="margin-top:10px; color:var(--eq-bar); font-size:13px;">✓ {{ toast }}</div>
     </div>
@@ -1422,6 +1479,7 @@ const ResultView = {
     const skipSet = ref(new Set());
     const columnNames = ref([]);
     const dynCols = ref([]);          // CTIS 动态栏位虚拟子列描述（meta.dyn_cols）
+    const condTips = ref([]);         // 条件对比徽章悬浮文本（下标 0..G-1 = COND1..，末位 = 默认组）
     const monitorMap = ref({});       // 关注栏位类型映射（col_seq → {field_type,type_label,…}）：差异栏位 [X-YYYY] 前缀
     const DYN_VBASE = 1000000;
     const ai = reactive({ enabled: false, model: "", loading: false, content: "", error: "" });
@@ -1443,6 +1501,7 @@ const ResultView = {
         skipSet.value = s;
         columnNames.value = cfg.column_names || [];
         dynCols.value = r.meta.dyn_cols || [];
+        condTips.value = buildCondTips(cfg, r.meta.cond_groups || []);
         if (r.meta.status === "running" || r.meta.status === "pending") {
           timer = setTimeout(load, 600);
         }
@@ -1512,6 +1571,40 @@ const ResultView = {
       const tf = (summary.value && summary.value.trailer_fields) || {};      return Object.keys(tf).map(k => ({ key: k, ...tf[k] }));
     });
 
+    // 条件对比徽章悬浮文本：cfg.cond_defs（组定义）+ meta.cond_groups（组统计）→ ["COND1…", …, "默认…"]
+    // 组内未覆盖的令牌（key/omit/ignore 为 null）按顶层规则展示（与引擎继承语义一致）
+    function buildCondTips(cfg, stats) {
+      const defs = cfg.cond_defs || [];
+      if (!defs.length) return [];
+      const nm = columnNames.value || [];
+      const colNameOf = (n) => {
+        const name = nm[n - 1];
+        return name ? n + "-" + name : String(n);
+      };
+      const seqNames = (seqStr) => (seqStr || "").split("/").filter(x => x).map(x => colNameOf(parseInt(x, 10))).join(",");
+      const ruleDesc = (keySeq, omitSeq, ignSeq) => {
+        const parts = [];
+        if (keySeq) parts.push("KEYSEQ：" + seqNames(keySeq));
+        if (omitSeq) parts.push("OMIT：" + seqNames(omitSeq));
+        if (ignSeq) parts.push("IGN：" + seqNames(ignSeq));
+        return parts.join("；") || "（无规则覆盖）";
+      };
+      const counts = (st) => st ? ` ｜ 行数 A ${st.a_rows ?? 0} · B ${st.b_rows ?? 0} · 差异 ${st.diff ?? 0}` : "";
+      const ignSeqOf = (cfg2) => (cfg2.ignore_columns || []).map(x => x + 1).join("/") || null;
+      const out = [];
+      for (let i = 0; i < defs.length; i++) {
+        const d = defs[i];
+        const head = "COND" + (i + 1) + (d.name ? "（" + d.name + "）" : "") + " ";
+        const dKey = d.key_seq || cfg.key_seq || "";
+        const dOmit = d.omit_seq || cfg.omit_seq || "";
+        const dIgn = d.ignore_seq || ignSeqOf(cfg);
+        out.push(head + ruleDesc(dKey, dOmit, dIgn) + counts(stats[i]));
+      }
+      out.push("默认（顶层规则兜底） " + ruleDesc(cfg.key_seq, cfg.omit_seq, ignSeqOf(cfg))
+              + counts(stats.length ? stats[stats.length - 1] : null));
+      return out;
+    }
+
     // 差异列差异度：列出全部有差异的列，按频次降序（freq 键经 JSON 后为字符串），附列名
     // CTIS 虚拟子列：编号显示 107-1B 短标签、名称用完整列名
     const diffConcentration = computed(() => {
@@ -1570,7 +1663,7 @@ const ResultView = {
     }
 
     return { meta, summary, zoneCounts, error, skipSet, columnNames, dynCols, trailerChips, monitorMap,
-             diffConcentration, concList, concShown, loadMoreConc,
+             condTips, diffConcentration, concList, concShown, loadMoreConc,
              dupTopA, dupTopB, incrText,
              ai, aiHtml, runAnalyze, exportUrl, onRerun, fmtTime, fmtDur, editLabel, backText,
              sourceA, sourceB, goBack: () => emit("back"),
@@ -1716,15 +1809,15 @@ const ResultView = {
                    :extra-exports="[
                      { url: '/api/jobs/' + jobId + '/export?mode=fields', label: '⬇ 仅差异栏位', title: '仅差异栏位导出：一条字段差异一行（键值/栏位号/栏位名/两侧取值）' },
                      { url: '/api/jobs/' + jobId + '/export?mode=collect', label: '⬇ 差异采集表(xlsx)', title: '差异采集对比案例 Excel（CollectComparisonCaseTemplate 20 列）' }]"
-                   :monitor-map="monitorMap"
+                   :monitor-map="monitorMap" :cond-tips="condTips"
                    :supports-note="true" :notes="notes" :note-count="zoneNoteCounts.diff||0" :ext-query="globalQ" :ext-query-nonce="globalNonce" :notes-nonce="notesNonce" @save-note="onSaveNote" />
         <ZonePanel :job-id="jobId" zone="unmatched" label="⬛ 未匹配（仅单侧存在）" :total="zoneCounts.unmatched||0"
                    :skip-set="skipSet" :column-names="columnNames" :dyn-cols="dynCols" :source-a="sourceA" :source-b="sourceB" :open-by-default="false" :records-open="false" :page-size="10" :export-url="exportUrl('unmatched')"
-                   :monitor-map="monitorMap"
+                   :monitor-map="monitorMap" :cond-tips="condTips"
                    :supports-note="true" :notes="notes" :note-count="zoneNoteCounts.unmatched||0" :ext-query="globalQ" :ext-query-nonce="globalNonce" :notes-nonce="notesNonce" @save-note="onSaveNote" />
         <ZonePanel :job-id="jobId" zone="equal" label="🟢 完全匹配（默认折叠）" :total="zoneCounts.equal||0"
                    :skip-set="skipSet" :column-names="columnNames" :dyn-cols="dynCols" :source-a="sourceA" :source-b="sourceB" :open-by-default="false" :records-open="false" :page-size="10" :export-url="exportUrl('equal')"
-                   :monitor-map="monitorMap"
+                   :monitor-map="monitorMap" :cond-tips="condTips"
                    :supports-note="true" :notes="notes" :note-count="zoneNoteCounts.equal||0" :ext-query="globalQ" :ext-query-nonce="globalNonce" :notes-nonce="notesNonce" @save-note="onSaveNote" />
         <ZonePanel :job-id="jobId" zone="trailer" label="🔵 尾部信息对比" :total="zoneCounts.trailer||0"
                    :skip-set="skipSet" :column-names="columnNames" :dyn-cols="dynCols" :source-a="sourceA" :source-b="sourceB" :open-by-default="true" :records-open="false" :page-size="10" :export-url="exportUrl('trailer')" />
@@ -4033,7 +4126,7 @@ const ReportZone = {
     </div>
     <div class="zone-body" v-if="open">
       <div class="empty" v-if="!loading && !rows.length">（无记录）</div>
-      <ReportRowRec v-for="r in rows" :key="r.key + r.status" :row="r" :sourceA="sourceA" :sourceB="sourceB" :section="section" :field-names="fieldNames" :monitor-map="monitorMap" />
+      <ReportRowRec v-for="r in rows" :key="r.key + r.status" :row="r" :sourceA="sourceA" :sourceB="sourceB" :section="section" :field-names="fieldNames" :monitor-map="monitorMap" :cond-tips="condTips" />
       <div class="zone-pager" v-if="total > pageSize" @click.stop>
         <button class="mini-btn" :disabled="page<=1" @click="loadPage(page-1)">上一页</button>
         <span>{{ page }} / {{ totalPages }}</span>
@@ -4397,15 +4490,15 @@ const ReportResultView = {
 
       <!-- key 含 finished_at：就地重跑完成后强制分区重挂载重新取数 -->
       <ReportZone :job-id="jobId" section="header" zone="all" title="报表头 · 全部行对照（差异字符高亮）" tone="diff"
-                  :default-open="true" :source-a="sourceA" :source-b="sourceB" :field-names="s.field_names || []" :monitor-map="monitorMap" :key="'h' + jobId + '-' + (sum.finished_at || 0)" />
+                  :default-open="true" :source-a="sourceA" :source-b="sourceB" :field-names="s.field_names || []" :monitor-map="monitorMap" :cond-tips="condTips" :key="'h' + jobId + '-' + (sum.finished_at || 0)" />
       <ReportZone :job-id="jobId" section="footer" zone="all" title="报表尾 · 全部行对照（差异字符高亮）" tone="diff"
-                  :default-open="true" :source-a="sourceA" :source-b="sourceB" :field-names="s.field_names || []" :monitor-map="monitorMap" :key="'f' + jobId + '-' + (sum.finished_at || 0)" />
+                  :default-open="true" :source-a="sourceA" :source-b="sourceB" :field-names="s.field_names || []" :monitor-map="monitorMap" :cond-tips="condTips" :key="'f' + jobId + '-' + (sum.finished_at || 0)" />
       <ReportZone :job-id="jobId" section="data" zone="diff" title="业务内容 · 部分匹配" tone="diff"
-                  :default-open="true" :source-a="sourceA" :source-b="sourceB" :field-names="s.field_names || []" :monitor-map="monitorMap" :key="'d1' + jobId + '-' + (sum.finished_at || 0)" />
+                  :default-open="true" :source-a="sourceA" :source-b="sourceB" :field-names="s.field_names || []" :monitor-map="monitorMap" :cond-tips="condTips" :key="'d1' + jobId + '-' + (sum.finished_at || 0)" />
       <ReportZone :job-id="jobId" section="data" zone="unmatched" title="业务内容 · 单侧不匹配" tone="unmatched"
-                  :default-open="true" :source-a="sourceA" :source-b="sourceB" :monitor-map="monitorMap" :key="'d2' + jobId + '-' + (sum.finished_at || 0)" />
+                  :default-open="true" :source-a="sourceA" :source-b="sourceB" :monitor-map="monitorMap" :cond-tips="condTips" :key="'d2' + jobId + '-' + (sum.finished_at || 0)" />
       <ReportZone :job-id="jobId" section="data" zone="equal" title="业务内容 · 完全匹配（已按字段排序对齐）" tone="equal"
-                  :default-open="false" :source-a="sourceA" :source-b="sourceB" :monitor-map="monitorMap" :key="'d3' + jobId + '-' + (sum.finished_at || 0)" />
+                  :default-open="false" :source-a="sourceA" :source-b="sourceB" :monitor-map="monitorMap" :cond-tips="condTips" :key="'d3' + jobId + '-' + (sum.finished_at || 0)" />
     </template>
   </div>
   <div v-else class="loading">加载中…</div>`,
@@ -5328,12 +5421,14 @@ const ConfigManagePage = {
 
     const cfgModal = reactive({ open: false, mode: "new", err: "", origin: null,
       form: { nickname: "", file_glob: "*", key_seq: "", omit_seq: "", delimiter: " | ",
-              source_a: "A", source_b: "B", pri_seq: "", addmod: "", target: "current.conf" } });
+              source_a: "A", source_b: "B", pri_seq: "", addmod: "", target: "current.conf",
+              cond_groups: [] } });
     function newConfig() {
       cfgModal.mode = "new"; cfgModal.err = ""; cfgModal.origin = null;
       Object.assign(cfgModal.form, { nickname: "", file_glob: "*", key_seq: "", omit_seq: "",
         delimiter: " | ", trailer_prefix: "|||||", encoding_a: "auto", encoding_b: "auto",
-        source_a: "A", source_b: "B", pri_seq: "", addmod: "", target: "current.conf" });
+        source_a: "A", source_b: "B", pri_seq: "", addmod: "", target: "current.conf",
+        cond_groups: [] });
       cfgModal.open = true;
     }
     // 勘误③：带入 current.conf 已有条目的完整配置 → 编辑后保存进新文件（供同一文本按不同配置对比）
@@ -5346,7 +5441,9 @@ const ConfigManagePage = {
         trailer_prefix: e.trailer_prefix || "|||||",
         encoding_a: e.encoding_a || "auto", encoding_b: e.encoding_b || "auto",
         source_a: e.source_a || "A", source_b: e.source_b || "B",
-        pri_seq: e.pri_seq || "", addmod: e.addmod || "", target: targetFile });
+        pri_seq: e.pri_seq || "", addmod: e.addmod || "", target: targetFile,
+        cond_groups: (e.cond_defs || []).map(g => ({ name: g.name || "", cond: g.cond || "",
+          key_seq: g.key_seq || "", omit_seq: g.omit_seq || "", ignore_seq: g.ignore_seq || "" })) });
       cfgModal.open = true;
     }
     function editConfig(c) {
@@ -5364,8 +5461,19 @@ const ConfigManagePage = {
         trailer_prefix: c.trailer_prefix || "|||||",
         encoding_a: c.encoding_a || "auto", encoding_b: c.encoding_b || "auto",
         source_a: c.source_a || "A", source_b: c.source_b || "B",
-        pri_seq: c.pri_seq || "", addmod: c.addmod || "", target: tgt });
+        pri_seq: c.pri_seq || "", addmod: c.addmod || "", target: tgt,
+        cond_groups: (c.cond_defs || []).map(g => ({ name: g.name || "", cond: g.cond || "",
+          key_seq: g.key_seq || "", omit_seq: g.omit_seq || "", ignore_seq: g.ignore_seq || "" })) });
       cfgModal.open = true;
+    }
+    // 条件对比组编辑：增删/上下移（顺序 = 路由优先级）
+    function addCondGroup() { cfgModal.form.cond_groups.push({ name: "", cond: "", key_seq: "", omit_seq: "", ignore_seq: "" }); }
+    function delCondGroup(i) { cfgModal.form.cond_groups.splice(i, 1); }
+    function moveCondGroup(i, d) {
+      const j = i + d;
+      if (j < 0 || j >= cfgModal.form.cond_groups.length) return;
+      const arr = cfgModal.form.cond_groups;
+      [arr[i], arr[j]] = [arr[j], arr[i]];
     }
     function cfgBody() {
       return {
@@ -5375,6 +5483,13 @@ const ConfigManagePage = {
         encoding_a: cfgModal.form.encoding_a, encoding_b: cfgModal.form.encoding_b,
         source_a: cfgModal.form.source_a || null, source_b: cfgModal.form.source_b || null,
         pri_seq: cfgModal.form.pri_seq || null, addmod: cfgModal.form.addmod || null,
+        // 条件对比组（显式传，空数组 = 清空）：仅下发非空条件行
+        cond_groups: (cfgModal.form.cond_groups || [])
+            .filter(g => (g.cond || "").trim()).map(g => ({
+              name: (g.name || "").trim(), cond: g.cond.trim(),
+              key_seq: (g.key_seq || "").trim() || null,
+              omit_seq: (g.omit_seq || "").trim() || null,
+              ignore_seq: (g.ignore_seq || "").trim() || null })),
         target: cfgModal.form.target || "current.conf",
         // 需求⑦：编辑模式携带来源文件+行号 → 后端按行精准覆盖原行（另存为/新增不带）
         source_file: cfgModal.mode === "edit" && cfgModal.origin ? cfgModal.origin.file : null,
@@ -5519,6 +5634,7 @@ const ConfigManagePage = {
              entryQuery, entryPick, entryOptions, pickEntry,
              saveAsModal, openSaveAs, saveAs,
              cfgModal, newConfig, editConfig, saveConfig, deleteConfig, configNicks, missCount,
+             addCondGroup, delCondGroup, moveCondGroup,
              groups, grpErr, grpBusy, loadGroups, grpModal, newGroup, editGroup, saveGroup,
              deleteGroup, importGroups, fmtTime,
              tlConfigs, tlErr, tlBusy, loadTlConfigs,
@@ -5703,6 +5819,26 @@ const ConfigManagePage = {
               </select></div>
             <div class="field" v-else><label>保存目标（写入规则所在文件，其他文件不受影响）</label>
               <input :value="cfgModal.form.target" disabled /></div>
+          </div>
+          <!-- 条件对比组（[] 段）：行按条件首中路由，组内 KEY/OMIT/IGN 覆盖顶层令牌；未命中走顶层默认规则 -->
+          <div class="cond-groups-editor">
+            <div class="cge-head"><b>条件对比组</b>
+              <button class="mini-btn" @click="addCondGroup">＋ 添加条件组</button>
+              <span class="hint" style="margin-left:8px;">按顺序首中生效；组内 KEY/OMIT/IGN 留空 = 继承上方顶层令牌；未命中任何条件的行走顶层默认规则</span>
+            </div>
+            <div class="cge-row" v-for="(g, gi) in cfgModal.form.cond_groups" :key="gi">
+              <span class="cge-badge">{{ 'COND' + (gi + 1) }}</span>
+              <input class="cge-name" v-model="g.name" placeholder="组名（可空）" />
+              <input class="cge-cond mono" v-model="g.cond" placeholder="条件，如 5<3 或 5=1/2/3,7=A*（多字段逗号分隔）" />
+              <input class="cge-seq mono" v-model="g.key_seq" placeholder="KEY 如 3/5/7" />
+              <input class="cge-seq mono" v-model="g.omit_seq" placeholder="OMIT" />
+              <input class="cge-seq mono" v-model="g.ignore_seq" placeholder="IGN" />
+              <button class="mini-btn" @click="moveCondGroup(gi, -1)" :disabled="gi === 0">↑</button>
+              <button class="mini-btn" @click="moveCondGroup(gi, 1)" :disabled="gi === cfgModal.form.cond_groups.length - 1">↓</button>
+              <button class="mini-btn danger" @click="delCondGroup(gi)">删除</button>
+            </div>
+            <p class="hint" v-if="!cfgModal.form.cond_groups.length" style="margin:4px 0 0;">
+              未配置条件组 = 全部行走上方顶层规则（与现有行为一致）。</p>
           </div>
           <p class="hint" style="margin:10px 0 0;">保存写入规则所在的目标配置文件（目标内同昵称+通配名规则替换、否则追加，其他文件不受影响）；不想改动原文件时点「另存为」存为新配置文件；已有替换规则与列名映射保留。</p>
           <div class="error-box" v-if="cfgModal.err">{{ cfgModal.err }}</div>

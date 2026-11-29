@@ -90,6 +90,7 @@ public final class HtmlReportWriter {
         String basisHtml = basis.isEmpty()
                 ? ""
                 : "<div class=\"basis\"><div class=\"basis-lbl\">结论依据</div><p>" + esc(basis) + "</p></div>";
+        String condHtml = condGroupsHtml(meta);
         return """
 <!DOCTYPE html>
 <html lang="zh-CN">
@@ -137,6 +138,19 @@ section.facts {
 }
 .facts .lbl { font-size: 11.5px; color: var(--ink-soft); white-space: nowrap; }
 .facts .sep { border-left: 1px solid var(--rule); }
+
+/* 条件对比分组条：徽章 + 条件表达式 + 行数分布（仅开启条件对比的作业渲染） */
+section.condrules {
+  display: flex; gap: 10px; align-items: flex-start;
+  border-bottom: 1px solid var(--rule); padding: 10px 0 12px;
+}
+.condrules .cr-lbl { flex: none; font-size: 12px; font-weight: 700; color: var(--ledger); padding-top: 4px; }
+.condrules .cr-items { display: flex; flex-wrap: wrap; gap: 6px; }
+.condrules .cr-item {
+  font-size: 12px; color: var(--ink-soft); background: var(--panel);
+  border: 1px solid var(--rule); border-radius: 3px; padding: 3px 9px; line-height: 1.7;
+}
+.condrules .cr-item b { color: var(--ink); }
 
 /* 结论条：左侧结论依据（蓝框一段话），右侧最终评判（绿框） */
 section.verdict {
@@ -225,6 +239,7 @@ footer { margin-top: 48px; padding-top: 14px; border-top: 1px solid var(--rule);
     <div class="cell sep"><div class="num">%s</div><div class="lbl">仅 %s 存在</div></div>
   </section>
 
+%s
   <section class="verdict">
     %s
     <div class="grade"><div class="lbl">最终评判</div><span class="grade-badge %s">%s</span></div>
@@ -243,8 +258,58 @@ footer { margin-top: 48px; padding-top: 14px; border-top: 1px solid var(--rule);
                         esc(srcA), esc(meta == null ? "" : meta.fileA),
                         esc(srcB), esc(meta == null ? "" : meta.fileB),
                         ta, esc(srcA), tb, esc(srcB), eq, df, oa, esc(srcA), ob, esc(srcB),
-                        basisHtml, gradeCls, esc(finalLabel),
+                        condHtml, basisHtml, gradeCls, esc(finalLabel),
                         body);
+    }
+
+    /** 条件对比分组条 HTML（仅开启条件对比的作业渲染）：徽章 + 条件表达式（合并覆盖规则）+ 行数/差异分布。 */
+    private static String condGroupsHtml(JobMeta meta) {
+        if (meta == null || meta.condGroups == null || meta.condGroups.isEmpty()) return "";
+        com.textdiff.engine.CompareConfig cfg;
+        try {
+            cfg = com.textdiff.engine.Rules.parseLegacy(meta.configLine == null ? "" : meta.configLine,
+                    " | ", "|||||");
+        } catch (RuntimeException e) {
+            return "";
+        }
+        if (!cfg.condEnabled()) return "";
+        StringBuilder sb = new StringBuilder();
+        sb.append("<section class=\"condrules\"><div class=\"cr-lbl\">条件对比</div><div class=\"cr-items\">");
+        for (int gi = 0; gi < cfg.condGroups.size() && gi < meta.condGroups.size() - 1; gi++) {
+            com.textdiff.engine.CondGroup g = cfg.condGroups.get(gi);
+            JobMeta.CondStat st = meta.condGroups.get(gi);
+            StringBuilder d = new StringBuilder();
+            for (var p : g.predicates()) {
+                if (d.length() > 0) d.append("，");
+                d.append(p.toText());
+            }
+            d.append("；KEY=").append(seq1b(g.keyColumns() != null ? g.keyColumns() : cfg.keyColumns));
+            var omit = g.omitColumns() != null ? g.omitColumns() : cfg.omitColumns;
+            var ign = g.ignoreColumns() != null ? g.ignoreColumns() : cfg.ignoreColumns;
+            if (omit != null && !omit.isEmpty()) d.append("；OMIT=").append(seq1b(omit));
+            if (ign != null && !ign.isEmpty()) d.append("；IGN=").append(seq1b(ign));
+            sb.append("<span class=\"cr-item\"><b>COND").append(gi + 1).append("</b>");
+            if (g.name() != null && !g.name().isEmpty()) sb.append("（").append(esc(g.name())).append("）");
+            sb.append(' ').append(esc(d.toString()))
+                    .append(" ｜ A侧行 ").append(st.aRows).append(" · 差异 ").append(st.diff)
+                    .append("</span>");
+        }
+        JobMeta.CondStat def = meta.condGroups.get(meta.condGroups.size() - 1);
+        sb.append("<span class=\"cr-item\"><b>默认</b> 顶层规则兜底 ｜ A侧行 ").append(def.aRows)
+                .append(" · 差异 ").append(def.diff).append("</span>");
+        sb.append("</div></section>");
+        return sb.toString();
+    }
+
+    /** 0-based 列号 → 1-based "/" 序列。 */
+    private static String seq1b(java.util.List<Integer> cols) {
+        if (cols == null || cols.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int c : cols) {
+            if (sb.length() > 0) sb.append('/');
+            sb.append(c + 1);
+        }
+        return sb.toString();
     }
 
     /** 最终评判取 AI 判词与数值分级中更严重的一档（序越大越严重），避免 AI 判词弱化真实差异规模。 */

@@ -92,6 +92,39 @@ public final class DiffDetailExcel {
             r = kv(sheet, r, "状态情况", g.desc());
             r = kv(sheet, r, "总体评判", g.label());
 
+            if (cfg.condEnabled() && s.condStats != null && !s.condStats.isEmpty()) {
+                r = section(sheet, r, "条件对比分组（行按条件首中路由，组内用覆盖规则比对）", head);
+                List<String> names = cfg.columnNames;
+                for (int gi = 0; gi < cfg.condGroups.size() && gi < s.condStats.size() - 1; gi++) {
+                    com.textdiff.engine.CondGroup grp = cfg.condGroups.get(gi);
+                    Summary.CondStat st = s.condStats.get(gi);
+                    StringBuilder d = new StringBuilder();
+                    for (var p : grp.predicates()) {
+                        if (d.length() > 0) d.append("，");
+                        d.append(p.toText());
+                    }
+                    d.append("；KEY=").append(seqStr(grp.keyColumns() != null ? grp.keyColumns() : cfg.keyColumns));
+                    List<Integer> omit = grp.omitColumns() != null ? grp.omitColumns() : cfg.omitColumns;
+                    List<Integer> ign = grp.ignoreColumns() != null ? grp.ignoreColumns() : cfg.ignoreColumns;
+                    if (omit != null && !omit.isEmpty()) d.append("；OMITSEQ=").append(seqStr(omit));
+                    if (ign != null && !ign.isEmpty()) d.append("；IGNORESEQ=").append(seqStr(ign));
+                    d.append(" ｜ A侧行 ").append(st.aRows()).append(" · B侧行 ").append(st.bRows())
+                            .append(" · 匹配 ").append(st.equal()).append(" · 差异 ").append(st.diff())
+                            .append(" · 仅A ").append(st.onlyA()).append(" · 仅B ").append(st.onlyB());
+                    String title = "COND" + (gi + 1) + (grp.name() == null || grp.name().isEmpty()
+                            ? "" : "（" + grp.name() + "）");
+                    r = kv(sheet, r, wrap, title, d.toString());
+                }
+                Summary.CondStat def = s.condStats.get(s.condStats.size() - 1);
+                r = kv(sheet, r, wrap, "默认（顶层规则兜底）",
+                        "KEYSEQ=" + seqStr(cfg.keyColumns)
+                                + (cfg.omitColumns.isEmpty() ? "" : "；OMITSEQ=" + seqStr(cfg.omitColumns))
+                                + (cfg.ignoreColumns.isEmpty() ? "" : "；IGNORESEQ=" + seqStr(cfg.ignoreColumns))
+                                + " ｜ A侧行 " + def.aRows() + " · B侧行 " + def.bRows()
+                                + " · 匹配 " + def.equal() + " · 差异 " + def.diff()
+                                + " · 仅A " + def.onlyA() + " · 仅B " + def.onlyB());
+            }
+
             if (s.trailerFields != null && !s.trailerFields.isEmpty()) {
                 r = section(sheet, r, "头部字段对照", head);
                 for (Map.Entry<String, Summary.TrailerField> e : s.trailerFields.entrySet()) {
@@ -124,11 +157,14 @@ public final class DiffDetailExcel {
                                     CompareConfig cfg, List<com.textdiff.store.JobMeta.DynCol> dyn,
                                     Map<Integer, com.textdiff.store.DiscardField> monitor) throws IOException {
         SXSSFSheet sheet = wb.createSheet("差异记录详情");
+        boolean cond = cfg.condEnabled();
         sheet.setColumnWidth(0, 40 * 256);
         sheet.setColumnWidth(1, 20 * 256);
-        sheet.setColumnWidth(2, 120 * 256);
+        if (cond) sheet.setColumnWidth(2, 14 * 256);
+        sheet.setColumnWidth(cond ? 3 : 2, 120 * 256);
         Row hr = sheet.createRow(0);
-        String[] headers = {"键值", "状态", "差异明细"};
+        String[] headers = cond ? new String[]{"键值", "状态", "对比规则", "差异明细"}
+                : new String[]{"键值", "状态", "差异明细"};
         for (int i = 0; i < headers.length; i++) hr.createCell(i).setCellValue(headers[i]);
         int[] r = {1};
         try (var stream = ResultFiles.stream(Path.of(job.resultDir).resolve(ResultFiles.RESULT_JSONL))) {
@@ -137,7 +173,11 @@ public final class DiffDetailExcel {
                         cfg.sourceA, cfg.sourceB);
                 if (parts == null) return;
                 Row row0 = sheet.createRow(r[0]++);
-                for (int i = 0; i < parts.length; i++) row0.createCell(i).setCellValue(parts[i]);
+                int ci = 0;
+                row0.createCell(ci++).setCellValue(parts[0]);
+                row0.createCell(ci++).setCellValue(parts[1]);
+                if (cond) row0.createCell(ci++).setCellValue(CsvExporter.condBadge(row.cond));
+                row0.createCell(ci).setCellValue(parts[2]);
             });
         }
     }
@@ -148,6 +188,17 @@ public final class DiffDetailExcel {
     private static String colName(List<String> names, int col) {
         return names != null && col < names.size() && names.get(col) != null && !names.get(col).isBlank()
                 ? names.get(col) : "栏位" + (col + 1);
+    }
+
+    /** 0-based 列号 → 1-based "/" 序列（条件组规则展示）。 */
+    private static String seqStr(List<Integer> cols) {
+        if (cols == null || cols.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int c : cols) {
+            if (sb.length() > 0) sb.append('/');
+            sb.append(c + 1);
+        }
+        return sb.toString();
     }
 
     private static int section(SXSSFSheet sheet, int r, String title, CellStyle head) {

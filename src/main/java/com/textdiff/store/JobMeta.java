@@ -22,6 +22,8 @@ public final class JobMeta {
     public Incr incr;
     /** CTIS 动态栏位虚拟子列注册表（可空 = 非展开作业）：前端渲染与导出列名的依据。 */
     public List<DynCol> dynCols;
+    /** 条件对比分组统计（仅开启条件对比的作业非空；顺序 = 条件组配置顺序，末项为默认兜底组）。 */
+    public List<CondStat> condGroups;
     /** CTIS 动态栏位解析告警（栏位定位失败等；不阻断比对）。 */
     public List<String> dynWarnings;
     public Map<Integer, Long> diffColFreq;
@@ -41,6 +43,24 @@ public final class JobMeta {
         public DupKey(String key, long count) {
             this.key = key;
             this.count = count;
+        }
+    }
+
+    /** 条件组统计条目：组名（空 = 展示层回退 CONDn）+ 行数/结果分布（Summary.CondStat 镜像）。 */
+    public static final class CondStat {
+        public String name;
+        public long aRows, bRows, equal, diff, onlyA, onlyB;
+
+        public CondStat() {}
+
+        public CondStat(String name, long aRows, long bRows, long equal, long diff, long onlyA, long onlyB) {
+            this.name = name;
+            this.aRows = aRows;
+            this.bRows = bRows;
+            this.equal = equal;
+            this.diff = diff;
+            this.onlyA = onlyA;
+            this.onlyB = onlyB;
         }
     }
 
