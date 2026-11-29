@@ -72,8 +72,16 @@
 - **AI 并发控制**：`[ai] max-concurrency`（默认 2，env `TEXTDIFF_AI_MAX_CONCURRENCY`），批量任务经信号量限制同时调用 AI 的并发数。
 - **批量重新生成**：任务管理页勾选任务批量重跑（差异 CSV / AI 分析），可选未来执行时间（datetime-local）；`POST /api/tasks/batch-regenerate`（task_ids / job_ids + run_at）；`scheduled_at` 持久化（JSONL + H2 `task_record` 补列），重启后由调度器到点恢复执行。
 
+### 6. 知识关联分析独立链路与知识库管理页（2026-11-30，feat/ai-knowledge 分支）
+
+- **设计原则**：原 AI 归纳分析链路（模板 v3.1 / prompt.md / ai_analysis.md / 触发按钮 / aiStatus）一行不改；新链路完全并行。
+- **知识库管理页（🧠 知识库）**：条目 CRUD（新增/修改/删除），写操作纳入配置锁闭强校验（`/api/knowledge` 加入前后端两份锁闭路径表）；条目五要素（适用范围/特征/判定/处理/依据）+ 自动 ID（K-%03d，删除不复用）；存储 `configs/ai-knowledge.json`（无状态读改写 + 原子落盘，损坏按空容错，页面与手工编辑互通）。
+- **知识关联分析**：独立模板 `knowledge-analysis-template.md` v1.0（v3.1 全量规程 + `{{aiKnowledge}}` 知识注入段 + 报告第五节「已知项命中汇总」），`PromptRenderer.renderKnowledge` 产出 `results/{jobId}/knowledge-prompt.md`；`AiAnalyzer.analyzeKnowledge` 同步执行产出 `ai_knowledge_analysis.md`（超预算/上下文超限自动紧凑重渲重试，同原链路策略）。提示词内置注入规则：命中条目按「处理」归类改记第五节、背景知识禁业务归因、未覆盖不得臆测为已知。
+- **开关与门禁**：config.ini `[ai]` 段 `knowledge-enabled`（默认 false）+ `knowledge-nicks`（裸昵称逗号分隔白名单，env `TEXTDIFF_AI_KNOWLEDGE_ENABLED/NICKS` 可覆盖），重启生效；双闸过滤（作业级白名单 × 条目级适用范围，裸昵称取 configLine 首段、复合昵称取首段、忽略大小写）。白名单内对比的结果页出现「🧠 关联知识分析」按钮（meta 响应新增 `knowledge_enabled` 下发，前端零解析），未开启的对比不显示；`POST /api/jobs/{id}/analyze-knowledge`（门禁：AI 未启用 503 / 非白名单 403）、`GET /api/jobs/{id}/knowledge-analysis`（已有报告回显）。
+- **并发与隔离**：新链路同步执行不触碰 aiStatus、不登记任务、不进导出/导入链（ai-export zip 仅含 prompt.md，新文件天然不混入）；重复触发无锁（与原 /analyze 同策略）。
+
 ## 四、当前状态
 
 - 分支模型：`main` 主线（tag `v*` 触发 Release），CI 双平台矩阵常绿。
-- 测试：143 例全绿（引擎/存储/AI/任务/端点/真实数据端到端，无样例数据环境自动跳过）。
+- 测试：454 例全绿（引擎/存储/AI/任务/端点/真实数据端到端）。
 - 已知边界（Python 版遗留未移植）：Excel 配置导出、split 文本拆分端点返回 501；`POST /api/settings/runtime|ai` 为只读提示（改 config.ini 重启）。

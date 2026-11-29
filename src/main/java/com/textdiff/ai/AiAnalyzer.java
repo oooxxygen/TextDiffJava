@@ -27,6 +27,9 @@ import java.util.concurrent.Executors;
 public final class AiAnalyzer {
     private static final DateTimeFormatter TS = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
+    /** 知识关联分析产物（与 ai_analysis.md 并行，互不覆盖）。 */
+    public static final String KNOWLEDGE_ANALYSIS_FILE = "ai_knowledge_analysis.md";
+
     private final JobStore store;
     private final AppConfig cfg;
     private final Path configsDir;
@@ -112,6 +115,59 @@ public final class AiAnalyzer {
             prompt = prompt.substring(0, (int) budget)
                     + "\n\n> ⚠ 提示词超出上下文预算，超出部分已截断；结论请基于已有信息给出。\n";
             java.nio.file.Files.writeString(dir.resolve("prompt.md"), prompt,
+                    java.nio.charset.StandardCharsets.UTF_8);
+        }
+        return client.complete(prompt);
+    }
+
+    /**
+     * 知识关联分析（同步执行，供结果页「关联知识分析」按钮直接调用）：知识模板渲染
+     * knowledge-prompt.md → 调模型 → ai_knowledge_analysis.md。与原 analyze() 完全并行：
+     * 不读不写 job.aiStatus、不动 prompt.md / ai_analysis.md；失败向上抛出（控制器转 503）。
+     * 门禁（AI 可用性 + 白名单）由 JobController 负责。
+     */
+    public String analyzeKnowledge(String jobId) throws Exception {
+        JobRecord job = store.getJob(jobId);
+        if (job == null || !JobRecord.DONE.equals(job.status)) {
+            throw new IllegalStateException("作业不存在或尚未完成，无法执行知识关联分析: " + jobId);
+        }
+        Path dir = Path.of(job.resultDir);
+        JobMeta meta = ResultFiles.readMeta(dir);
+        Summary summary = ResultFiles.readSummary(dir);
+        AiClient client = new AiClient(cfg.ai());
+
+        // 全量预算渲染（knowledge-prompt.md 恒产出，供审计/移植）
+        PromptRenderer.renderKnowledge(dir, job, meta, summary, configsDir, fieldMaps, PromptRenderer.Budget.FULL);
+        String prompt = java.nio.file.Files.readString(dir.resolve(PromptRenderer.KNOWLEDGE_PROMPT_FILE),
+                java.nio.charset.StandardCharsets.UTF_8);
+
+        String content;
+        try {
+            // 提示词超出预算：直接以紧凑预算重渲，适配小上下文窗口（≤256K）
+            content = prompt.length() > cfg.ai().maxPromptChars()
+                    ? completeCompactKnowledge(client, dir, job, meta, summary)
+                    : client.complete(prompt);
+        } catch (AiClient.ContextTooLongException e) {
+            // 模型侧仍报上下文超限：压缩提示词后重试（不做无意义原样重发）
+            content = completeCompactKnowledge(client, dir, job, meta, summary);
+        }
+        java.nio.file.Files.write(dir.resolve(KNOWLEDGE_ANALYSIS_FILE),
+                content.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return content;
+    }
+
+    /** 紧凑预算重渲 knowledge-prompt.md 后调用；仍超预算则截断正文（保证可送达）。 */
+    private String completeCompactKnowledge(AiClient client, Path dir, JobRecord job, JobMeta meta,
+                                            Summary summary) throws Exception {
+        PromptRenderer.renderKnowledge(dir, job, meta, summary, configsDir, fieldMaps,
+                PromptRenderer.Budget.COMPACT);
+        String prompt = java.nio.file.Files.readString(dir.resolve(PromptRenderer.KNOWLEDGE_PROMPT_FILE),
+                java.nio.charset.StandardCharsets.UTF_8);
+        long budget = cfg.ai().maxPromptChars();
+        if (prompt.length() > budget) {
+            prompt = prompt.substring(0, (int) budget)
+                    + "\n\n> ⚠ 提示词超出上下文预算，超出部分已截断；结论请基于已有信息给出。\n";
+            java.nio.file.Files.writeString(dir.resolve(PromptRenderer.KNOWLEDGE_PROMPT_FILE), prompt,
                     java.nio.charset.StandardCharsets.UTF_8);
         }
         return client.complete(prompt);

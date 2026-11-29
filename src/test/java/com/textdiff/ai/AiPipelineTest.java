@@ -8,6 +8,8 @@ import com.textdiff.engine.Status;
 import com.textdiff.engine.Summary;
 import com.textdiff.store.JobMeta;
 import com.textdiff.store.JobRecord;
+import com.textdiff.store.KnowledgeEntry;
+import com.textdiff.store.KnowledgeStore;
 import com.textdiff.store.ResultFiles;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -175,5 +177,127 @@ class AiPipelineTest {
                     new com.textdiff.config.StoreConfig(false),
                     new com.textdiff.config.AppConfig.AiConfig(enabled, baseUrl, key, model, timeout));
         }
+    }
+
+    // ---- 知识关联分析（独立链路）：新模板渲染 + 原链路零侵入 ----
+
+    @Test
+    void knowledgeRenderingInjectsEntriesAndLeavesOriginalUntouched(@TempDir Path dir) throws Exception {
+        writeResult(dir);
+        Summary s = new Summary();
+        s.totalA = 3;
+        s.diff = 2;
+        s.diffColFreq.put(1, 2L);
+        JobRecord job = new JobRecord("jK", "b1", "样例", "NICK:*.txt:KEYSEQ=1", "a.txt", "b.txt",
+                dir.toString());
+        JobMeta meta = ResultFiles.buildMeta(job, "utf-8", "utf-8", s);
+        ResultFiles.writeMeta(dir, meta);
+        Path configs = dir.resolve("configs");
+        KnowledgeStore.create(configs, new KnowledgeEntry("", "时间戳平移", "", "yyyyMMddHHmmss 形态",
+                "已知表示差异", "归入已知项", "复核确认", ""));
+        KnowledgeStore.create(configs, new KnowledgeEntry("", "专属规则", "NICK", "值形态",
+                "已知默认值差异", "归入已知项", "依据", ""));
+
+        Path kp = PromptRenderer.renderKnowledge(dir, job, meta, s, configs, null, PromptRenderer.Budget.FULL);
+        assertEquals(dir.resolve("knowledge-prompt.md"), kp);
+        String text = Files.readString(kp, StandardCharsets.UTF_8);
+        assertFalse(text.contains("{{"), "占位符全部填充");
+        assertTrue(text.contains("知识关联分析提示词模板 v1.0"), "知识模板标识");
+        assertTrue(text.contains("已知项与背景知识（人工登记知识库）"));
+        assertTrue(text.contains("【全局知识】"));
+        assertTrue(text.contains("【昵称 NICK 专属知识】"));
+        assertTrue(text.contains("K-001"));
+        assertTrue(text.contains("K-002"));
+        assertTrue(text.contains("五、已知项命中汇总"), "报告第五节格式");
+        assertTrue(text.contains("宁可新报，不可漏报"), "使用规则块");
+
+        // 原链路零侵入：render 产物 prompt.md 无知识节、模板版本仍是 v3.1
+        Path p = PromptRenderer.render(dir, job, meta, s, configs, null);
+        String original = Files.readString(p, StandardCharsets.UTF_8);
+        assertFalse(original.contains("已知项与背景知识"), "原链路不注入知识库");
+        assertFalse(original.contains("知识库使用规则"));
+        assertTrue(original.contains("模板版本：v3.1"));
+    }
+
+    @Test
+    void knowledgeEmptyShowsNote(@TempDir Path dir) throws Exception {
+        writeResult(dir);
+        Summary s = new Summary();
+        s.totalA = 1;
+        s.equal = 1;
+        JobRecord job = new JobRecord("jK2", "b1", "n", "NICK:*.txt:KEYSEQ=1", "a", "b", dir.toString());
+        Path configs = dir.resolve("configs");
+        Path kp = PromptRenderer.renderKnowledge(dir, job, null, s, configs, null, PromptRenderer.Budget.FULL);
+        String text = Files.readString(kp, StandardCharsets.UTF_8);
+        assertTrue(text.contains("尚无适用条目"), "空库占位说明");
+        assertTrue(text.contains("（知识库无命中）"), "报告第五节空命中约定");
+    }
+
+    @Test
+    void bareNicknameFallsBackThroughComposite(@TempDir Path dir) {
+        JobRecord withLine = new JobRecord("j1", "b1", "样例", "NICK:*.txt:KEYSEQ=1", "a", "b", dir.toString());
+        assertEquals("NICK", PromptRenderer.bareNickname(withLine));
+        JobRecord composite = new JobRecord("j2", "b1", "NICK · a.txt", "", "a", "b", dir.toString());
+        assertEquals("NICK", PromptRenderer.bareNickname(composite), "复合昵称（昵称 · 文件名）取首段");
+        assertEquals("", PromptRenderer.bareNickname(null));
+    }
+
+    @Test
+    void analyzeKnowledgeProducesParallelArtifacts(@TempDir Path dir) throws Exception {
+        writeResult(dir);
+        Summary s = new Summary();
+        s.diff = 2;
+        s.diffColFreq.put(1, 2L);
+        JobRecord job = new JobRecord("jKB", "b1", "昵称A", "NICK:*.txt:KEYSEQ=1",
+                dir.resolve("01A3020D.v01").toString(), "b", dir.toString());
+        job.status = JobRecord.DONE;
+        job.aiStatus = "done"; // 模拟原链路已有产物：新链路不得触碰
+        ResultFiles.writeSummary(dir, s);
+
+        String reply = "## 五、已知项命中汇总\n\n| 条目ID | 命中栏位 | 命中次数 | 命中说明 |\n|---|---|---|---|\n"
+                + "| K-001 | 第2列 | 2 | 日期平移 |";
+        HttpServer server = HttpServer.create(new InetSocketAddress(0), 0);
+        server.createContext("/v1/chat/completions", ex -> {
+            String body = "{\"choices\":[{\"message\":{\"content\":"
+                    + com.textdiff.store.Json.MAPPER.writeValueAsString(reply) + "}}]}";
+            byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().add("Content-Type", "application/json");
+            ex.sendResponseHeaders(200, bytes.length);
+            try (OutputStream os = ex.getResponseBody()) {
+                os.write(bytes);
+            }
+        });
+        server.start();
+        int port = server.getAddress().getPort();
+
+        var aiCfg = new com.textdiff.config.AppConfig.AiConfig(true, "openai",
+                "http://127.0.0.1:" + port + "/v1", "sk-test", "test-model", 5, 120000L, 3, 2000L, 2,
+                true, java.util.List.of("NICK"));
+        var cfg = new com.textdiff.config.AppConfig(
+                new com.textdiff.config.ServerConfig("127.0.0.1", 0),
+                com.textdiff.config.EngineConfig.defaults(),
+                new com.textdiff.config.StoreConfig(false), aiCfg);
+
+        var store = new com.textdiff.store.FileJobStore(dir.resolve("store"));
+        store.saveJob(job);
+        var maps = new com.textdiff.store.FieldMapStore(dir.resolve("fmaps"), false);
+        try {
+            KnowledgeStore.create(dir.resolve("configs"),
+                    new KnowledgeEntry("", "全局条目", "", "形态", "已知表示差异", "归入已知项", "依据", ""));
+            var analyzer = new AiAnalyzer(store, cfg, new com.textdiff.config.AppPaths(dir, dir), null, maps);
+            String content = analyzer.analyzeKnowledge("jKB");
+
+            assertTrue(content.contains("已知项命中汇总"));
+            assertTrue(Files.exists(dir.resolve(AiAnalyzer.KNOWLEDGE_ANALYSIS_FILE)), "知识关联分析产物落盘");
+            String kp = Files.readString(dir.resolve("knowledge-prompt.md"), StandardCharsets.UTF_8);
+            assertTrue(kp.contains("K-001"), "知识库条目注入");
+            assertTrue(kp.contains("知识关联分析提示词模板 v1.0"));
+            assertFalse(kp.contains("{{"));
+            assertFalse(Files.exists(dir.resolve("ai_analysis.md")), "原链路产物不受影响");
+            assertEquals("done", store.getJob("jKB").aiStatus, "新链路不触碰 aiStatus");
+        } finally {
+            maps.close();
+        }
+        server.stop(0);
     }
 }

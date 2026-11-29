@@ -25,7 +25,7 @@ const LOCK_WRITE_PREFIXES = [
   "/api/settings/ai", "/api/settings/runtime", "/api/settings/jvm", "/api/settings/extract",
   "/api/settings/tasks", "/api/configs", "/api/config-files", "/api/charset-map",
   "/api/ctis-dyn/import", "/api/discard-fields", "/api/compare-groups", "/api/split-configs",
-  "/api/textline-configs",
+  "/api/textline-configs", "/api/knowledge",
 ];
 const LOCK_WRITE_EXEMPT = ["/api/config-lock", "/api/settings/ai/test"];
 function lockBlocks(method, url) {
@@ -1425,6 +1425,8 @@ const ResultView = {
     const monitorMap = ref({});       // 关注栏位类型映射（col_seq → {field_type,type_label,…}）：差异栏位 [X-YYYY] 前缀
     const DYN_VBASE = 1000000;
     const ai = reactive({ enabled: false, model: "", loading: false, content: "", error: "" });
+    // 知识关联分析（白名单内对比专属）：enabled 来自 meta.knowledge_enabled；报告独立于 ai.content
+    const kb = reactive({ enabled: false, loading: false, content: "", error: "" });
     // 记录评议(note) + 全局搜索
     const notes = ref({});               // { key: {note, zone, updated_at} }
     const zoneNoteCounts = ref({});      // { zone: count }
@@ -1438,6 +1440,7 @@ const ResultView = {
       try {
         const r = await api(`/api/jobs/${props.jobId}/meta`);
         meta.value = r.meta; summary.value = r.summary; zoneCounts.value = r.zone_counts || {};
+        kb.enabled = !!r.meta.knowledge_enabled;
         const cfg = r.meta.config || {};
         const s = new Set([...(cfg.omit_columns || []), ...(cfg.ignore_columns || [])]);
         skipSet.value = s;
@@ -1462,18 +1465,35 @@ const ResultView = {
       try { const r = await api("/api/ai/status"); ai.enabled = r.enabled; ai.model = r.model; }
       catch (e) {}
     }
+    // 已有知识关联分析报告回显（切到结果页时读取；作业未分析过则 exists=false）
+    async function loadKnowledgeAnalysis() {
+      try {
+        const r = await api(`/api/jobs/${props.jobId}/knowledge-analysis`);
+        kb.content = r.exists ? (r.content || "") : "";
+      } catch (e) { /* 回显失败静默：按钮重新分析即可 */ }
+    }
+    async function runKnowledgeAnalyze() {
+      kb.loading = true; kb.error = "";
+      try {
+        const r = await jpost(`/api/jobs/${props.jobId}/analyze-knowledge`, {});
+        kb.content = r.content;
+        notify("知识关联分析完成");
+      } catch (e) { kb.error = e.message; }
+      finally { kb.loading = false; }
+    }
     async function loadNotes() {
       try {
         const r = await api(`/api/jobs/${props.jobId}/notes`);
         notes.value = r.notes || {}; zoneNoteCounts.value = r.zone_note_counts || {};
       } catch (e) {}
     }
-    onMounted(() => { load(); loadAi(); loadNotes(); });
+    onMounted(() => { load(); loadAi(); loadNotes(); loadKnowledgeAnalysis(); });
     watch(() => props.jobId, () => {
       meta.value = null; summary.value = null; ai.content = ""; ai.error = "";
+      kb.enabled = false; kb.content = ""; kb.error = "";
       notes.value = {}; zoneNoteCounts.value = {}; globalQ.value = ""; globalApplied.value = false;
       monitorMap.value = {};
-      load(); loadNotes();
+      load(); loadNotes(); loadKnowledgeAnalysis();
     });
 
     // ---- 全局搜索：驱动三个数据分区 ----
@@ -1555,6 +1575,7 @@ const ResultView = {
     function exportUrl(zone) { return `/api/jobs/${props.jobId}/export?zone=${zone}`; }
     function onRerun(id) { emit("rerun", id); }
     const aiHtml = computed(() => renderMarkdown(ai.content));
+    const kbHtml = computed(() => renderMarkdown(kb.content));
     const sourceA = computed(() => srcA(meta.value && meta.value.config));
     const sourceB = computed(() => srcB(meta.value && meta.value.config));
     // 返回键文案：按进入来源区分（批次 / 任务管理 / 作业列表）
@@ -1573,6 +1594,7 @@ const ResultView = {
              diffConcentration, concList, concShown, loadMoreConc,
              dupTopA, dupTopB, incrText,
              ai, aiHtml, runAnalyze, exportUrl, onRerun, fmtTime, fmtDur, editLabel, backText,
+             kb, kbHtml, runKnowledgeAnalyze,
              sourceA, sourceB, goBack: () => emit("back"),
              notes, zoneNoteCounts, notesNonce, globalQ, globalApplied, globalNonce,
              doGlobalSearch, clearGlobal, onSaveNote, scrollSyncOn, toggleScrollSync };
@@ -1685,6 +1707,10 @@ const ResultView = {
             <button v-if="ai.enabled" class="btn sm" @click="runAnalyze" :disabled="ai.loading">
               {{ ai.loading ? '分析中…' : '生成建议' }}
             </button>
+            <button v-if="ai.enabled && kb.enabled" class="btn sm" @click="runKnowledgeAnalyze" :disabled="kb.loading"
+                    title="知识关联分析：注入人工登记知识库（config.ini [ai] 白名单内对比专属，未开启的对比不显示本按钮）">
+              {{ kb.loading ? '分析中…' : '🧠 关联知识分析' }}
+            </button>
           </div>
         </div>
         <div class="card-body">
@@ -1692,6 +1718,21 @@ const ResultView = {
           <div v-else-if="ai.error" class="error-box">{{ ai.error }}</div>
           <div v-else-if="ai.content" class="ai-content md" v-html="aiHtml"></div>
           <div v-else class="ai-hint">点击「生成建议」，将本次<b>聚合统计</b>（不含任何单元格原始值）交由大模型分析。</div>
+        </div>
+      </div>
+
+      <!-- 知识关联分析（白名单内对比专属）：点「🧠 关联知识分析」生成，独立于上方 AI 优化建议 -->
+      <div class="card" v-if="summary && kb.enabled && (kb.content || kb.error)">
+        <div class="card-head">🧠 关联知识分析
+          <div class="head-actions">
+            <button class="mini-btn" @click="runKnowledgeAnalyze" :disabled="kb.loading"
+                    :title="kb.loading ? '分析中…' : '按当前知识库重新分析'">↻ 重新分析</button>
+          </div>
+        </div>
+        <div class="card-body">
+          <div v-if="kb.error" class="error-box">{{ kb.error }}</div>
+          <div v-else-if="kb.content" class="ai-content md" v-html="kbHtml"></div>
+          <div v-else class="ai-hint">正在分析…</div>
         </div>
       </div>
 
@@ -5825,10 +5866,172 @@ const ConfigManagePage = {
   </div>`,
 };
 
+/* ---------- 知识库管理页：知识关联分析的人工登记知识（新增/修改/删除 + 注入状态回显） ---------- */
+const KnowledgePage = {
+  components: { ListPager },
+  setup() {
+    const entries = ref([]); const err = ref(""); const busy = ref(false);
+    const info = reactive({ enabled: false, nicks: [] });
+    const kbQuery = ref("");
+    async function load() {
+      busy.value = true;
+      try {
+        const r = await api("/api/knowledge");
+        entries.value = r.entries || [];
+        info.enabled = !!r.enabled; info.nicks = r.nicks || [];
+        err.value = "";
+      } catch (e) { err.value = e.message; }
+      finally { busy.value = false; }
+    }
+    onMounted(load);
+    const filtered = computed(() => {
+      const q = kbQuery.value.trim().toLowerCase();
+      if (!q) return entries.value;
+      return entries.value.filter(e =>
+        [e.id, e.title, e.scope_nick, e.verdict, e.action]
+          .some(v => (v || "").toLowerCase().indexOf(q) >= 0));
+    });
+    const pg = usePager(() => filtered.value, 50);
+    watch(kbQuery, () => pg.reset());
+
+    const kbModal = reactive({ open: false, mode: "new", err: "",
+      form: { id: "", title: "", scope_nick: "", pattern: "", verdict: "", action: "归入已知项",
+              basis: "", registered_at: "" } });
+    function openNew() {
+      kbModal.mode = "new"; kbModal.err = "";
+      Object.assign(kbModal.form, { id: "", title: "", scope_nick: "", pattern: "", verdict: "",
+        action: "归入已知项", basis: "", registered_at: "" });
+      kbModal.open = true;
+    }
+    function openEdit(e) {
+      kbModal.mode = "edit"; kbModal.err = "";
+      Object.assign(kbModal.form, { id: e.id, title: e.title, scope_nick: e.scope_nick || "",
+        pattern: e.pattern || "", verdict: e.verdict || "", action: e.action || "",
+        basis: e.basis || "", registered_at: e.registered_at || "" });
+      kbModal.open = true;
+    }
+    async function saveKb() {
+      kbModal.err = "";
+      if (!kbModal.form.title.trim()) { kbModal.err = "标题不能为空"; return; }
+      try {
+        const body = { title: kbModal.form.title, scope_nick: kbModal.form.scope_nick,
+                       pattern: kbModal.form.pattern, verdict: kbModal.form.verdict,
+                       action: kbModal.form.action, basis: kbModal.form.basis };
+        if (kbModal.mode === "new") await jpost("/api/knowledge", body);
+        else await api("/api/knowledge/" + encodeURIComponent(kbModal.form.id),
+                       { method: "PUT", headers: { "Content-Type": "application/json" },
+                         body: JSON.stringify(body) });
+        kbModal.open = false;
+        load();
+        notify(kbModal.mode === "new" ? "知识条目已登记" : "知识条目已更新");
+      } catch (e) { kbModal.err = "保存失败: " + e.message; }
+    }
+    async function deleteKb(e) {
+      const ok = await askConfirm(`删除知识条目 ${e.id}「${e.title}」？已生成的分析报告不受影响（其引用的条目ID 不再回收复用）。`, { danger: true });
+      if (!ok) return;
+      try {
+        await api("/api/knowledge/" + encodeURIComponent(e.id), { method: "DELETE" });
+        notify("知识条目已删除");
+        load();
+      } catch (err2) { notify("删除失败: " + err2.message, "err"); }
+    }
+    return { entries, err, busy, info, kbQuery, filtered, pg, kbModal,
+             openNew, openEdit, saveKb, deleteKb, load, fmtTime };
+  },
+  template: `
+  <div>
+    <PageHeader title="知识库管理" sub="知识关联分析的人工登记知识：已知项（命中后归入报告「已知项命中汇总」，不再作为新问题罗列）与背景知识（字段业务含义，供 AI 理解而非猜测）" />
+    <!-- 🔒 锁闭只读标识：新增/修改/删除按钮置灰（后台 423 强校验兜底） -->
+    <div class="card ro-banner" v-if="cfgLock.locked">
+      <div class="card-body ro-banner-row">
+        🔒 配置已锁闭：本页面为<b>只读</b>——查询、刷新可用；新增 / 修改 / 删除已置灰，
+        如需变更请先到「设置」页解除锁闭。
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-head">🔗 注入状态
+        <div class="head-actions"><button class="mini-btn" @click="load" :disabled="busy">↻ 刷新</button></div>
+      </div>
+      <div class="card-body">
+        <div v-if="info.enabled" class="hint" style="color:var(--eq-bar);">
+          ✅ 知识关联分析已开启——白名单昵称：<template v-if="info.nicks.length"><span v-for="(n, i) in info.nicks" :key="n"><span v-if="i">、</span><b>{{ n }}</b></span></template><template v-else>（空：白名单为空，无任何对比会显示「关联知识分析」按钮）</template>
+        </div>
+        <div v-else class="hint">⛔ 知识关联分析未开启（knowledge-enabled = false）：所有对比的结果页不显示「关联知识分析」按钮。</div>
+        <p class="hint" style="margin:8px 0 0;">开关与白名单在 config.ini [ai] 段：knowledge-enabled / knowledge-nicks（对比配置裸昵称，逗号分隔），修改后<b>重启生效</b>；条目按「适用范围」二次过滤——留空为全局条目（所有开启对比注入），填裸昵称则仅该对比注入。</p>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-head">🧠 知识条目（{{ entries.length }} 条）
+        <div class="head-actions">
+          <ListPager :page="pg.page" :pages="pg.pages" :total="pg.total" :size="pg.size" @go="pg.go" @resize="pg.resize" />
+          <button class="mini-btn" @click="load" :disabled="busy">↻ 刷新</button>
+          <button class="mini-btn" @click="openNew" :disabled="cfgLock.locked" title="配置已锁闭：新增不可用">＋ 新增条目</button>
+        </div>
+      </div>
+      <div class="card-body">
+        <div class="sec-search">
+          <label>搜索 <input v-model="kbQuery" placeholder="按 ID / 标题 / 适用范围 / 判定 / 处理" style="width:280px;" /></label>
+        </div>
+        <div class="error-box" v-if="err">{{ err }}</div>
+        <div class="empty" v-if="!filtered.length">尚无知识条目。建议从 AI 分析报告中的已知重复项提炼：特征写值形态（如 yyyyMMddHHmmss 平移），依据写何时如何确认。</div>
+        <div v-else style="overflow-x:auto;">
+          <table class="discard-table">
+            <thead><tr><th>ID</th><th>标题</th><th>适用范围</th><th>特征</th><th>判定</th><th>处理</th><th>登记</th><th style="width:130px;">操作</th></tr></thead>
+            <tbody>
+              <tr v-for="e in pg.paged" :key="e.id">
+                <td><b>{{ e.id }}</b></td>
+                <td>{{ e.title }}</td>
+                <td><span class="group-badge" v-if="!e.scope_nick">全局</span><span v-else>{{ e.scope_nick }}</span></td>
+                <td class="vals">{{ e.pattern || '—' }}</td>
+                <td>{{ e.verdict || '—' }}</td>
+                <td>{{ e.action || '归入已知项' }}</td>
+                <td>{{ e.registered_at || '—' }}</td>
+                <td>
+                  <button class="mini-btn" @click="openEdit(e)" :disabled="cfgLock.locked"
+                          :title="cfgLock.locked ? '配置已锁闭：修改不可用（只读）' : '修改该条目'">✏️ 修改</button>
+                  <button class="mini-btn" @click="deleteKb(e)" :disabled="cfgLock.locked"
+                          :title="cfgLock.locked ? '配置已锁闭：删除不可用（只读）' : '删除该条目'">🗑 删除</button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="hint" style="margin:8px 0 0;">条目五要素：适用范围（留空=全局 / 裸昵称）、特征（值形态描述，未来支持正则预匹配）、判定、处理（建议：归入已知项 / 降级提示 / 仅供参考）、依据（何时如何确认）；ID 自动分配（K-xxx），删除不复用。</p>
+      </div>
+    </div>
+
+    <!-- 条目 新增/修改 弹框 -->
+    <div class="modal-mask" v-if="kbModal.open" @click.self="kbModal.open=false">
+      <div class="modal">
+        <div class="modal-head">{{ kbModal.mode === 'new' ? '新增知识条目' : '修改知识条目「' + kbModal.form.id + '」' }}
+          <button class="modal-x" @click="kbModal.open=false">✕</button></div>
+        <div class="modal-body">
+          <div class="form-grid">
+            <div class="field"><label>标题 *</label><input v-model="kbModal.form.title" placeholder="如 更新时间批次时间戳平移" /></div>
+            <div class="field"><label>适用范围（留空 = 全局；填对比配置裸昵称）</label><input v-model="kbModal.form.scope_nick" placeholder="如 客户信息表" /></div>
+            <div class="field" style="grid-column:1/-1;"><label>特征（值形态描述，供 AI 匹配差异表现）</label>
+              <textarea v-model="kbModal.form.pattern" rows="2" placeholder="如 A→B 均为 yyyyMMddHHmmss 形态，B≥A 且整列同向平移"></textarea></div>
+            <div class="field"><label>判定（如 已知表示差异 / 已知默认值差异 / 背景知识）</label><input v-model="kbModal.form.verdict" placeholder="已知表示差异（导出批次时间不同）" /></div>
+            <div class="field"><label>处理（建议：归入已知项 / 降级提示 / 仅供参考）</label><input v-model="kbModal.form.action" placeholder="归入已知项" /></div>
+            <div class="field" style="grid-column:1/-1;"><label>依据（何时、如何确认）</label>
+              <textarea v-model="kbModal.form.basis" rows="2" placeholder="如 2026-11 三次作业复核确认，源头为导出脚本"></textarea></div>
+            <div class="field" v-if="kbModal.mode === 'edit'"><label>登记日期（留空保留原值）</label><input v-model="kbModal.form.registered_at" placeholder="YYYY-MM-DD" /></div>
+          </div>
+          <div class="error-box" v-if="kbModal.err">{{ kbModal.err }}</div>
+        </div>
+        <div class="modal-foot">
+          <button class="btn ghost" @click="kbModal.open=false">取消</button>
+          <button class="btn primary" @click="saveKb">保存</button>
+        </div>
+      </div>
+    </div>
+  </div>`,
+};
+
 const App = {
   components: { SubmitForm, JobList, BatchView, ResultView, SettingsPage, SplitPage, SplitResultView,
                 TaskManagerPage, ReportPage, ReportBatchView, ReportResultView,
-                CustomPage, CustomBatchView, CustomResultView, BatchSummaryPage, ConfigManagePage,
+                CustomPage, CustomBatchView, CustomResultView, BatchSummaryPage, ConfigManagePage, KnowledgePage,
                 TextLinePage, TextLineBatchView, TextLineResultView,
                 AppDialog, AppChoice, AppBusy, AppToast },
   setup() {
@@ -5914,6 +6117,7 @@ const App = {
     <button class="nav-btn" :class="['jobs','batch','batchreport'].includes(tab)?'active':''" @click="tab='jobs'">📋 作业列表</button>
     <button class="nav-btn" :class="tab==='tasks'?'active':''" @click="tab='tasks'">🗂 任务管理</button>
     <button class="nav-btn" :class="tab==='configmgr'?'active':''" @click="tab='configmgr'">⚙️ 配置管理</button>
+    <button class="nav-btn" :class="tab==='knowledge'?'active':''" @click="tab='knowledge'">🧠 知识库</button>
     <span class="nav-divider"></span>
     <button class="nav-btn" :class="tab==='result'?'active':''" @click="tab='result'" :disabled="!jobId">📊 结果</button>
     <button class="nav-btn" :class="tab==='settings'?'active':''" @click="tab='settings'">🔧 设置</button>
@@ -5951,6 +6155,7 @@ const App = {
                       :key="summaryBatchId" :back-text="summaryBackText"
                       @back="tab = summaryBackTab" />
     <ConfigManagePage v-else-if="tab==='configmgr'" :encodings="encodings" />
+    <KnowledgePage v-else-if="tab==='knowledge'" />
     <SettingsPage v-else-if="tab==='settings'" @edit-split-config="editSplitConfig" />
     <AppDialog />
     <AppChoice />

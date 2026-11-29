@@ -33,7 +33,8 @@ public class ConfigWriteGuard implements HandlerInterceptor {
             "/api/discard-fields",
             "/api/compare-groups",
             "/api/split-configs",
-            "/api/textline-configs"
+            "/api/textline-configs",
+            "/api/knowledge"             // 知识库条目增删改（查询与 /analyze-knowledge 触发不受限）
     );
 
     /** 锁闭下仍允许的写请求（不落配置盘）。 */

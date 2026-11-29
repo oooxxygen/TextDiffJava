@@ -27,7 +27,7 @@ docker run -p 8080:8080 -v $PWD/data:/data textdiffjava
 
 ## 二、config.ini 配置参考
 
-优先级：环境变量 > config.ini > 内置默认。可用环境变量：`TEXTDIFF_HOST / TEXTDIFF_PORT / TEXTDIFF_MAX_THREADS / TEXTDIFF_MAX_IN_MEMORY_BYTES / TEXTDIFF_STORE_ENABLED / TEXTDIFF_AI_ENABLED / TEXTDIFF_AI_BASE_URL / TEXTDIFF_AI_API_KEY / TEXTDIFF_AI_MODEL / TEXTDIFF_AI_TIMEOUT / TEXTDIFF_AI_MAX_PROMPT_CHARS / TEXTDIFF_AI_RETRIES / TEXTDIFF_AI_RETRY_BACKOFF_MS`。
+优先级：环境变量 > config.ini > 内置默认。可用环境变量：`TEXTDIFF_HOST / TEXTDIFF_PORT / TEXTDIFF_MAX_THREADS / TEXTDIFF_MAX_IN_MEMORY_BYTES / TEXTDIFF_STORE_ENABLED / TEXTDIFF_AI_ENABLED / TEXTDIFF_AI_BASE_URL / TEXTDIFF_AI_API_KEY / TEXTDIFF_AI_MODEL / TEXTDIFF_AI_TIMEOUT / TEXTDIFF_AI_MAX_PROMPT_CHARS / TEXTDIFF_AI_RETRIES / TEXTDIFF_AI_RETRY_BACKOFF_MS / TEXTDIFF_AI_KNOWLEDGE_ENABLED / TEXTDIFF_AI_KNOWLEDGE_NICKS`。
 
 | 段 | 键 | 默认 | 说明 |
 |---|---|---|---|
@@ -44,6 +44,8 @@ docker run -p 8080:8080 -v $PWD/data:/data textdiffjava
 | [ai] | retries | 3 | 弱网容错：瞬时错误重试次数 |
 | [ai] | retry-backoff-ms | 2000 | 重试退避基数（指数退避） |
 | [ai] | max-concurrency | 2 | AI 任务并发上限：批量任务并行时同时调用 AI 的最大数（防冲击服务方） |
+| [ai] | knowledge-enabled | false | 知识关联分析总开关：开启后白名单内对比的结果页出现「关联知识分析」按钮（原 AI 归纳分析不受影响） |
+| [ai] | knowledge-nicks | 空 | 知识关联分析白名单：对比配置裸昵称，逗号分隔；空 = 不对任何对比开启（修改后重启生效） |
 
 ## 三、新建对比
 
@@ -146,6 +148,15 @@ INCT0101:01A***0*.v01:KEYSEQ=3/4/5:OMITSEQ=1/2/10:DELIM= | :ENCA=auto:SRCA=A:TRA
 - 瞬时错误（超时/连接失败/429/5xx）指数退避重试；参数/鉴权错误快速失败不空转；
 - 提示词超 `max-prompt-chars` 预算或模型报上下文超限 → 自动紧凑压缩重渲（top 20 差异列、每列 3 组采样、属性表聚焦差异列）后重试。
 
+### 知识关联分析（独立链路）
+
+在原 AI 归纳分析完全不变的前提下，为「需要结合人工分析经验」的对比提供第二条 AI 链路：
+
+- **知识库管理页（🧠 知识库）**：登记知识条目（新增 / 修改 / 删除，写操作受配置锁闭强校验 423）。条目五要素：适用范围（留空 = 全局 / 填对比配置裸昵称）、特征（值形态描述，如 `yyyyMMddHHmmss` 平移）、判定、处理（建议：归入已知项 / 降级提示 / 仅供参考）、依据（何时如何确认）；ID 自动分配（K-xxx）且删除不复用。存储 `configs/ai-knowledge.json`（页面 CRUD 与手工编辑互通）。登记建议：从 AI 分析报告的已知重复项提炼，AI 起草条目、人工审定入库。
+- **开启方式**：config.ini `[ai]` 段 `knowledge-enabled = true` + `knowledge-nicks = 昵称1,昵称2`（对比配置裸昵称，修改后重启生效）；双闸过滤——总开关+白名单决定哪些对比显示按钮，条目「适用范围」决定注入哪些条目（全局条目 + 昵称专属条目）。
+- **触发与产物**：白名单内对比的结果页出现「🧠 关联知识分析」按钮（未开启的对比不显示）；点击同步执行（1–4 分钟），报告展示在独立卡片，与原「AI 优化建议」互不影响、不占用 aiStatus。提示词落盘 `results/{jobId}/knowledge-prompt.md`，产物落盘 `results/{jobId}/ai_knowledge_analysis.md`（原 prompt.md / ai_analysis.md 不变）。
+- **知识提示词**：独立模板 `prompts/knowledge-analysis-template.md` v1.0（= 分析模板 v3.1 全量规程 + 知识库注入段 + 报告第五节「已知项命中汇总」），可放 `configs/knowledge-analysis-template.md` 覆盖。注入规则写明：命中条目按「处理」归类、不列入二/三/四节正文、改记报告第五节（条目ID 照抄 K-xxx）；背景知识仅用于理解字段含义，禁止据此做业务归因；清单未覆盖的差异不得臆测为已知——宁可新报，不可漏报。
+
 ## 七、任务管理
 
 每次对比完成自动登记两条**默认生成任务**（层级：批次 → 作业 → 任务，与对比结果页一致）：
@@ -166,7 +177,7 @@ INCT0101:01A***0*.v01:KEYSEQ=3/4/5:OMITSEQ=1/2/10:DELIM= | :ENCA=auto:SRCA=A:TRA
 ```
 运行目录/
 ├── config.ini            # 配置（首次启动自动生成）
-├── configs/              # 对比配置（{nickname}.conf）+ analysis-template.md 覆盖
+├── configs/              # 对比配置（{nickname}.conf）+ analysis-template.md / knowledge-analysis-template.md 覆盖 + ai-knowledge.json 知识库
 ├── results/
 │   ├── {jobId}/          # 作业结果：result.jsonl / summary.json / meta.json / prompt.md / ai_analysis.md
 │   └── {batchId}/export/ # 自动导出：全量/差异 CSV + AI 分析 Markdown
@@ -196,6 +207,8 @@ JSONL 文件层始终是事实来源；H2 仅尽力镜像，损坏自动重建�
 | POST `/api/configs/import-structure` `/api/configs/import-baseline` | 列名映射导入 / 基线导入 |
 | GET `/api/fieldmaps` `/api/fieldmaps/get` | 映射浏览 / 指定报表字段清单（含类型/长度） |
 | POST `/api/jobs/{id}/analyze` `/reanalyze` GET `/api/jobs/{id}/prompt` | AI 分析 / 重新分析 / 提示词下载 |
+| POST `/api/jobs/{id}/analyze-knowledge` GET `/api/jobs/{id}/knowledge-analysis` | 知识关联分析触发（白名单门禁 403 / AI 未启用 503）/ 已有报告回显 |
+| GET/POST `/api/knowledge`，PUT/DELETE `/api/knowledge/{id}` | 知识库条目管理（写操作受配置锁闭强校验 423）+ 注入状态回显（{enabled, nicks, entries}） |
 | GET `/api/jobs/{id}/export?zone=` | CSV 导出（全量/差异） |
 | GET `/api/tasks` POST `/api/tasks/{id}/regenerate` DELETE `/api/tasks/{id}` | 任务跟踪 |
 | GET/POST `/api/settings/tasks`，GET `/api/settings/ai|runtime`，POST `/api/settings/ai/test`，GET `/api/ai/status` | 设置与 AI 状态 |

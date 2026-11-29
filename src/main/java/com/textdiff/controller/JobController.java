@@ -30,17 +30,20 @@ public class JobController {
     private final com.textdiff.store.TaskStore taskStore;
     private final com.textdiff.store.SplitJobStore splitJobs;
     private final com.textdiff.store.FieldMapStore fieldMaps;
+    private final com.textdiff.config.AppConfig appConfig;
 
     public JobController(JobManager jobs, JobStore store, com.textdiff.ai.AiAnalyzer analyzer,
                          com.textdiff.store.TaskStore taskStore,
                          com.textdiff.store.SplitJobStore splitJobs,
-                         com.textdiff.store.FieldMapStore fieldMaps) {
+                         com.textdiff.store.FieldMapStore fieldMaps,
+                         com.textdiff.config.AppConfig appConfig) {
         this.jobs = jobs;
         this.store = store;
         this.analyzer = analyzer;
         this.taskStore = taskStore;
         this.splitJobs = splitJobs;
         this.fieldMaps = fieldMaps;
+        this.appConfig = appConfig;
     }
 
     @GetMapping("/joblist")
@@ -76,7 +79,12 @@ public class JobController {
         JobRecord job = require(id);
         var meta = ResultFiles.readMeta(Path.of(job.resultDir));
         Summary summary = ResultFiles.readSummary(Path.of(job.resultDir));
-        return ApiViews.metaResponse(job, meta, summary, fieldMaps::ownershipGroupOf);
+        Map<String, Object> out = new LinkedHashMap<>(
+                ApiViews.metaResponse(job, meta, summary, fieldMaps::ownershipGroupOf));
+        // 知识关联分析按钮显隐：开关开启且裸昵称命中白名单（前端零解析）
+        out.put("knowledge_enabled",
+                appConfig.ai().knowledgeApplies(com.textdiff.ai.PromptRenderer.bareNickname(job)));
+        return out;
     }
 
     @GetMapping("/jobs/{id}/result")
@@ -498,6 +506,43 @@ public class JobController {
         require(id);
         analyzer.reanalyze(id);
         return Map.of("ok", true);
+    }
+
+    /** 已有知识关联分析报告回显：{exists, content?}（结果页切换作业时读取）。 */
+    @GetMapping("/jobs/{id}/knowledge-analysis")
+    public Map<String, Object> knowledgeAnalysis(@PathVariable String id) {
+        JobRecord job = require(id);
+        java.nio.file.Path md = Path.of(job.resultDir).resolve(com.textdiff.ai.AiAnalyzer.KNOWLEDGE_ANALYSIS_FILE);
+        if (!java.nio.file.Files.isRegularFile(md)) return Map.of("exists", false);
+        try {
+            return Map.of("exists", true, "content",
+                    java.nio.file.Files.readString(md, java.nio.charset.StandardCharsets.UTF_8));
+        } catch (java.io.IOException e) {
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "知识关联分析结果读取失败");
+        }
+    }
+
+    /**
+     * 手动触发知识关联分析（同步执行，返回 {content}）：仅对开启知识关联分析的对比开放
+     * （knowledge-enabled + knowledge-nicks 白名单）；原 /analyze 链路与 aiStatus 不受影响。
+     */
+    @PostMapping("/jobs/{id}/analyze-knowledge")
+    public Map<String, Object> analyzeKnowledge(@PathVariable String id) {
+        JobRecord job = require(id);
+        if (!appConfig.ai().usable()) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "AI 未启用（设置页配置后可用）");
+        }
+        if (!appConfig.ai().knowledgeApplies(com.textdiff.ai.PromptRenderer.bareNickname(job))) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "该对比未开启知识关联分析（config.ini [ai] 白名单）");
+        }
+        try {
+            return Map.of("content", analyzer.analyzeKnowledge(id)); // 同步执行，前端等待结果
+        } catch (ResponseStatusException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+                    "知识关联分析失败: " + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+        }
     }
 
     private JobRecord require(String id) {

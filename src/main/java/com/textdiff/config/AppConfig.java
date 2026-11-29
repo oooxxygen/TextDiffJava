@@ -117,7 +117,11 @@ public final class AppConfig {
                 Long.parseLong(pick(env.apply("TEXTDIFF_AI_RETRY_BACKOFF_MS"), aiSec.get("retry-backoff-ms"),
                         "2000")),
                 Integer.parseInt(pick(env.apply("TEXTDIFF_AI_MAX_CONCURRENCY"), aiSec.get("max-concurrency"),
-                        "2")));
+                        "2")),
+                Boolean.parseBoolean(pick(env.apply("TEXTDIFF_AI_KNOWLEDGE_ENABLED"),
+                        aiSec.get("knowledge-enabled"), "false")),
+                parseKnowledgeNicks(pick(env.apply("TEXTDIFF_AI_KNOWLEDGE_NICKS"),
+                        aiSec.get("knowledge-nicks"), "")));
 
         AppConfig cfg = new AppConfig(new ServerConfig(host, port),
                 new EngineConfig(maxThreads, maxInMemoryBytes, extractDir, preExtractCount),
@@ -142,7 +146,7 @@ public final class AppConfig {
      */
     public record AiConfig(boolean enabled, String protocol, String baseUrl, String apiKey, String model,
                            int timeoutSeconds, long maxPromptChars, int retries, long retryBackoffMs,
-                           int maxConcurrency) {
+                           int maxConcurrency, boolean knowledgeEnabled, List<String> knowledgeNicks) {
         /** 兼容旧 5 参构造（测试/外部调用）。 */
         public AiConfig(boolean enabled, String baseUrl, String apiKey, String model, int timeoutSeconds) {
             this(enabled, "openai", baseUrl, apiKey, model, timeoutSeconds, 120000, 3, 2000, 2);
@@ -159,12 +163,34 @@ public final class AppConfig {
         public AiConfig(boolean enabled, String baseUrl, String apiKey, String model, int timeoutSeconds,
                         long maxPromptChars, int retries, long retryBackoffMs, int maxConcurrency) {
             this(enabled, "openai", baseUrl, apiKey, model, timeoutSeconds, maxPromptChars,
-                    retries, retryBackoffMs, maxConcurrency);
+                    retries, retryBackoffMs, maxConcurrency, false, List.of());
+        }
+
+        /** 兼容旧 10 参构造（未引入知识关联分析开关前的全参形式）。 */
+        public AiConfig(boolean enabled, String protocol, String baseUrl, String apiKey, String model,
+                        int timeoutSeconds, long maxPromptChars, int retries, long retryBackoffMs,
+                        int maxConcurrency) {
+            this(enabled, protocol, baseUrl, apiKey, model, timeoutSeconds, maxPromptChars,
+                    retries, retryBackoffMs, maxConcurrency, false, List.of());
         }
 
         public boolean usable() {
             return enabled && baseUrl != null && !baseUrl.isBlank() && model != null && !model.isBlank();
         }
+
+        /** 知识关联分析门禁：总开关开启且裸昵称命中白名单（忽略大小写）。 */
+        public boolean knowledgeApplies(String bareNick) {
+            if (!knowledgeEnabled || bareNick == null) return false;
+            String n = bareNick.strip();
+            return knowledgeNicks.stream().anyMatch(s -> s.equalsIgnoreCase(n));
+        }
+    }
+
+    /** 白名单解析：逗号/中文逗号分隔，去空白去空段。 */
+    static List<String> parseKnowledgeNicks(String raw) {
+        if (raw == null || raw.isBlank()) return List.of();
+        return java.util.Arrays.stream(raw.split("[,，]"))
+                .map(String::strip).filter(s -> !s.isEmpty()).toList();
     }
 
     /** 就地更新 ini 键值（保留注释与键序；键不存在时插入到所在段末尾）。 */
@@ -250,6 +276,11 @@ public final class AppConfig {
                 retry-backoff-ms = 2000
                 # AI 任务并发上限：批量作业并行完成时同时调用 AI 的最大并发数（个人 API 额度建议 1，防止触发账户限流）
                 max-concurrency = 1
+                # 知识关联分析：总开关开启且裸昵称命中白名单时，该对比的结果页出现「关联知识分析」
+                # （独立知识模板 + 知识库条目注入，不影响原 AI 归纳分析链路；修改后重启生效）
+                knowledge-enabled = false
+                # 白名单：对比配置裸昵称，逗号分隔（空 = 不对任何对比开启）
+                knowledge-nicks =
                 """.formatted(defEng.maxThreads(), defEng.maxInMemoryBytes());
         try {
             Path parent = path.getParent();

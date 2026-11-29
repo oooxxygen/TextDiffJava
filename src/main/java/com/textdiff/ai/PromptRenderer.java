@@ -26,6 +26,11 @@ public final class PromptRenderer {
     public static final String TEMPLATE_NAME = "analysis-template.md";
     public static final String TEMPLATE_VERSION = "v3.1";
 
+    /** 知识关联分析独立链路：新模板 + 知识库条目注入，产物 knowledge-prompt.md（不覆盖 prompt.md）。 */
+    public static final String KNOWLEDGE_TEMPLATE_NAME = "knowledge-analysis-template.md";
+    public static final String KNOWLEDGE_TEMPLATE_VERSION = "v1.0";
+    public static final String KNOWLEDGE_PROMPT_FILE = "knowledge-prompt.md";
+
     /**
      * 提示词预算：适配小上下文窗口（≤256K）。
      * FULL 适合大窗口；COMPACT 压缩采样、聚焦 top 差异列、裁剪栏位属性表。
@@ -97,6 +102,117 @@ public final class PromptRenderer {
         } catch (IOException e) {
             throw new IllegalStateException("内置提示词模板读取失败", e);
         }
+    }
+
+    static String loadKnowledgeTemplate(Path overrideDir) {
+        if (overrideDir != null) {
+            Path p = overrideDir.resolve(KNOWLEDGE_TEMPLATE_NAME);
+            if (Files.isRegularFile(p)) {
+                try {
+                    return Files.readString(p, StandardCharsets.UTF_8);
+                } catch (IOException ignored) {
+                }
+            }
+        }
+        try (InputStream in = PromptRenderer.class.getResourceAsStream("/prompts/" + KNOWLEDGE_TEMPLATE_NAME)) {
+            if (in == null) throw new IllegalStateException("内置知识关联分析模板缺失");
+            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            throw new IllegalStateException("内置知识关联分析模板读取失败", e);
+        }
+    }
+
+    /**
+     * 对比配置裸昵称：configLine 首段（Rules.parseLegacy，异常吞掉）→ 兜底 JobRecord.nickname；
+     * 复合昵称（"昵称 · 文件名"，批次/报表作业）取首段。供知识库条目适用范围匹配与白名单门禁。
+     */
+    public static String bareNickname(JobRecord job) {
+        if (job == null) return "";
+        String nick = null;
+        try {
+            nick = com.textdiff.engine.Rules.parseLegacy(job.configLine == null ? "" : job.configLine,
+                    " | ", "|||||").nickname;
+        } catch (RuntimeException ignored) {
+        }
+        if (nick == null || nick.isBlank()) nick = job.nickname;
+        if (nick != null && nick.contains(" · ")) nick = nick.split(" · ", 2)[0];
+        return nick == null ? "" : nick.strip();
+    }
+
+    /**
+     * 知识库注入段（知识关联分析模板专用 {{aiKnowledge}} 占位符）：分组渲染适用条目
+     * （全局 + 昵称专属）+ 使用规则块。仅在 renderKnowledge 链路调用——原 render/prompt.md 不受影响。
+     */
+    static String loadKnowledge(Path configsDir, JobRecord job) {
+        String nick = bareNickname(job);
+        StringBuilder sb = new StringBuilder("### 已知项与背景知识（人工登记知识库）\n\n");
+        java.util.List<com.textdiff.store.KnowledgeEntry> es = configsDir == null ? java.util.List.of()
+                : com.textdiff.store.KnowledgeStore.entriesFor(
+                        com.textdiff.store.KnowledgeStore.load(configsDir).entries(), nick);
+        if (es.isEmpty()) {
+            sb.append("（知识库中尚无适用条目：既无全局条目，也无适用范围为本对比裸昵称「").append(nick)
+                    .append("」的条目。以下规则仍然生效——所有差异按常规规程分析，报告第五节写「知识库无命中」。）\n\n");
+        } else {
+            java.util.List<com.textdiff.store.KnowledgeEntry> global =
+                    es.stream().filter(com.textdiff.store.KnowledgeEntry::global).toList();
+            java.util.List<com.textdiff.store.KnowledgeEntry> scoped =
+                    es.stream().filter(e -> !e.global()).toList();
+            if (!global.isEmpty()) {
+                sb.append("【全局知识】\n\n").append(renderKnowledgeEntries(global));
+            }
+            if (!scoped.isEmpty()) {
+                sb.append("【昵称 ").append(nick).append(" 专属知识】\n\n").append(renderKnowledgeEntries(scoped));
+            }
+        }
+        sb.append(KNOWLEDGE_RULES);
+        return sb.toString();
+    }
+
+    private static String renderKnowledgeEntries(java.util.List<com.textdiff.store.KnowledgeEntry> es) {
+        StringBuilder sb = new StringBuilder();
+        for (com.textdiff.store.KnowledgeEntry e : es) {
+            sb.append("#### ").append(e.id()).append(" ").append(e.title()).append("\n");
+            sb.append("- 适用范围：").append(e.global() ? "全局" : e.scopeNick()).append("\n");
+            if (!e.pattern().isEmpty()) sb.append("- 特征：").append(e.pattern()).append("\n");
+            sb.append("- 判定：").append(e.verdict().isEmpty() ? "（未填）" : e.verdict()).append("\n");
+            sb.append("- 处理：").append(e.action().isEmpty() ? "归入已知项" : e.action()).append("\n");
+            if (!e.basis().isEmpty()) sb.append("- 依据：").append(e.basis()).append("\n");
+            if (e.registeredAt() != null && !e.registeredAt().isEmpty()) {
+                sb.append("- 登记：").append(e.registeredAt()).append("\n");
+            }
+            sb.append("\n");
+        }
+        return sb.toString();
+    }
+
+    private static final String KNOWLEDGE_RULES =
+            "> 知识库使用规则：本次差异若命中上述条目（按条目「特征」与「适用范围」判断），按条目「处理」归类，"
+                    + "不列入报告第二/三/四节正文，改记入报告「五、已知项命中汇总」（条目ID 照抄 K-xxx 编号）；"
+                    + "背景知识条目仅用于理解字段含义与表示形态，禁止据此做业务归因；"
+                    + "清单未覆盖的差异不得臆测为已知——宁可新报，不可漏报。\n";
+
+    /**
+     * 知识关联分析渲染：知识模板（KNOWLEDGE_TEMPLATE_NAME，configs/ 可覆盖）+ 复用差异特征占位符
+     * + {{aiKnowledge}} 知识库注入段 → results/{jobId}/knowledge-prompt.md 落盘。
+     * 与原 render() 完全并行：不改 prompt.md、不动 analysis-template.md。
+     */
+    public static Path renderKnowledge(Path resultDir, JobRecord job, JobMeta meta, Summary summary,
+                                       Path overrideTemplateDir,
+                                       com.textdiff.store.FieldMapStore fieldMaps, Budget budget) {
+        String template = loadKnowledgeTemplate(overrideTemplateDir);
+        DiffFeatureExtractor.Features features = DiffFeatureExtractor.extract(
+                resultDir.resolve(ResultFiles.RESULT_JSONL));
+        Map<String, String> ph = placeholders(resultDir, job, meta, summary, features, fieldMaps, budget);
+        ph.put("templateVersion", KNOWLEDGE_TEMPLATE_VERSION);
+        ph.put("aiKnowledge", loadKnowledge(overrideTemplateDir, job));
+        String text = fill(template, ph);
+        Path out = resultDir.resolve(KNOWLEDGE_PROMPT_FILE);
+        try {
+            Files.writeString(out, text, StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            throw new IllegalStateException("knowledge-prompt.md 写入失败", e);
+        }
+        return out;
     }
 
     static Map<String, String> placeholders(Path resultDir, JobRecord job, JobMeta meta, Summary summary,
