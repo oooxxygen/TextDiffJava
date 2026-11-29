@@ -28,7 +28,7 @@ public class ConfigWriteGuard implements HandlerInterceptor {
             "/api/settings/tasks",
             "/api/configs",              // 配置保存/删除/导入（含 /configs/import-*）
             "/api/config-files",         // 配置文件新建/重命名/删除
-            "/api/charset-map/",
+            "/api/charset-map",          // 特殊编码字段映射导入（勿带尾斜杠：startsWith(prefix + "/") 才能命中子路径）
             "/api/ctis-dyn/import",
             "/api/discard-fields",
             "/api/compare-groups",

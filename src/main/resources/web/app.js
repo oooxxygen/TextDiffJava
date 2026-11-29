@@ -23,12 +23,13 @@ async function _rawApi(url, opts) {
 const cfgLock = reactive({ locked: false, loaded: false });
 const LOCK_WRITE_PREFIXES = [
   "/api/settings/ai", "/api/settings/runtime", "/api/settings/jvm", "/api/settings/extract",
-  "/api/settings/tasks", "/api/configs", "/api/config-files", "/api/charset-map/",
+  "/api/settings/tasks", "/api/configs", "/api/config-files", "/api/charset-map",
   "/api/ctis-dyn/import", "/api/discard-fields", "/api/compare-groups", "/api/split-configs",
   "/api/textline-configs",
 ];
 const LOCK_WRITE_EXEMPT = ["/api/config-lock", "/api/settings/ai/test"];
 function lockBlocks(method, url) {
+  if (!cfgLock.locked) return false; // 未锁闭一律放行（后台 423 仍兜底）；解锁后写接口立即可用
   const m = (method || "").toUpperCase();
   if (m !== "POST" && m !== "PUT" && m !== "DELETE" && m !== "PATCH") return false;
   const p = url.split("?")[0];
@@ -1340,7 +1341,7 @@ const ConfigPanel = {
       finally { busy.value = false; }
     }
 
-    return { editing, busy, err, form, columnNames, toast, confTarget, confFiles,
+    return { editing, busy, err, form, columnNames, toast, confTarget, confFiles, cfgLock,
              startEdit, cancel, rerun, rerunNicknames, saveConfig, syncLatest };
   },
   template: `
@@ -1352,7 +1353,8 @@ const ConfigPanel = {
         <button class="mini-btn" @click="syncLatest" :disabled="busy" title="按昵称从配置库拉取最新生效配置填入">↻ 同步最新配置</button>
         <button v-if="!editing" class="mini-btn" @click="startEdit">编辑</button>
         <button v-if="editing" class="mini-btn" @click="cancel">取消</button>
-        <button v-if="editing" class="mini-btn" @click="saveConfig" :disabled="busy">保存到配置</button>
+        <button v-if="editing" class="mini-btn" @click="saveConfig" :disabled="busy || cfgLock.locked"
+                :title="cfgLock.locked ? '配置已锁闭：保存不可用（修改仅驻留本页，「修改并重新执行 / 重跑同昵称」仍可用）' : '持久化到该作业来源配置文件（锁闭期间仅驻留本页）'">保存到配置</button>
         <button v-if="editing" class="mini-btn" @click="rerunNicknames" :disabled="busy"
                 title="以当前修改后的配置重跑本批次所有同昵称文本（普通文本对比则重跑批次下全部文本任务）">↻ 重跑同昵称</button>
         <button v-if="editing" class="btn sm" @click="rerun" :disabled="busy">
