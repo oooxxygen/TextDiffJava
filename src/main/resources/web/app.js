@@ -651,9 +651,9 @@ const RecordRow = {
   <div class="rec" ref="rootRef" :class="['s-' + row.status, isOpen ? 'open' : '', hasNote ? 'has-note' : '']">
     <div class="rec-head" @click="toggle">
       <span class="caret">▶</span>
+      <span v-if="condBadge" class="tag cond-badge" :title="condTip">{{ condBadge }}</span>
       <span class="key">{{ keyText(row.key) }}</span>
       <span class="tag" :class="row.status">{{ statusLabel(row.status) }}</span>
-      <span v-if="condBadge" class="tag cond-badge" :title="condTip">{{ condBadge }}</span>
       <span class="meta" v-if="row.diff_cols && row.diff_cols.length">差异列: {{ row.diff_cols.map(diffColLabel).join(', ') }}</span>
       <span class="rec-fill"></span>
       <button v-if="supportsNote" class="note-mark" :class="{ has: hasNote }" @click.stop="openNote"
