@@ -570,6 +570,7 @@ public class ConfigController {
         out.put("file_glob", cfg.fileGlob);
         out.put("key_seq", ApiPayloads.seq1based(cfg.keyColumns));
         out.put("omit_seq", ApiPayloads.seq1based(cfg.omitColumns));
+        out.put("cond_defs", ApiPayloads.condDefsOf(cfg));
         return out;
     }
 

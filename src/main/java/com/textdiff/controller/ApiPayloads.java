@@ -56,6 +56,26 @@ final class ApiPayloads {
     }
 
     /**
+     * 条件组定义（[] 段）→ 编辑器行列表：name/cond/key_seq/omit_seq/ignore_seq。
+     * key/omit/ignore 为 null = 继承顶层令牌（与引擎继承语义一致）。
+     */
+    static List<Map<String, Object>> condDefsOf(CompareConfig cfg) {
+        List<Map<String, Object>> defs = new ArrayList<>();
+        for (CondGroup g : cfg.condGroups) {
+            Map<String, Object> d = new LinkedHashMap<>();
+            d.put("name", g.name() == null || g.name().isEmpty() ? null : g.name());
+            List<String> preds = new ArrayList<>();
+            for (CondPredicate p : g.predicates()) preds.add(p.toText());
+            d.put("cond", String.join(",", preds));
+            d.put("key_seq", g.keyColumns() != null ? seq1based(g.keyColumns()) : null);
+            d.put("omit_seq", g.omitColumns() != null ? seq1based(g.omitColumns()) : null);
+            d.put("ignore_seq", g.ignoreColumns() != null ? seq1based(g.ignoreColumns()) : null);
+            defs.add(d);
+        }
+        return defs;
+    }
+
+    /**
      * 结构化条件组（编辑器行：name/cond/key_seq/omit_seq/ignore_seq）→ 追加 {@code [组名@条件:KEY=..;…]}
      * 段；空条件行跳过。随后的 parseLegacy 统一解析校验（非法即 400）。
      */
@@ -111,21 +131,7 @@ final class ApiPayloads {
         m.put("replace_rules", replaceRulesMap(cfg.replaceRules));
         // 条件对比组定义（[] 段；key/omit/ignore 为 null = 继承顶层令牌）：配置编辑与徽章悬浮的规则文本来源
         m.put("cond_enabled", cfg.condEnabled());
-        if (cfg.condEnabled()) {
-            List<Map<String, Object>> defs = new ArrayList<>();
-            for (CondGroup g : cfg.condGroups) {
-                Map<String, Object> d = new LinkedHashMap<>();
-                d.put("name", g.name() == null || g.name().isEmpty() ? null : g.name());
-                List<String> preds = new ArrayList<>();
-                for (CondPredicate p : g.predicates()) preds.add(p.toText());
-                d.put("cond", String.join(",", preds));
-                d.put("key_seq", g.keyColumns() != null ? seq1based(g.keyColumns()) : null);
-                d.put("omit_seq", g.omitColumns() != null ? seq1based(g.omitColumns()) : null);
-                d.put("ignore_seq", g.ignoreColumns() != null ? seq1based(g.ignoreColumns()) : null);
-                defs.add(d);
-            }
-            m.put("cond_defs", defs);
-        }
+        if (cfg.condEnabled()) m.put("cond_defs", condDefsOf(cfg));
         m.put("group", ownershipGroup != null && !ownershipGroup.isEmpty()
                 ? ownershipGroup
                 : (cfg.group == null || cfg.group.isEmpty() ? cfg.nickname : cfg.group));

@@ -77,6 +77,13 @@ public class SubmitController {
         return Map.of("batch_id", batch.id, "job_ids", ids);
     }
 
+    /** 条件组编辑器行（body.cond_groups）→ 结构化列表；非法形状返回 null（无条件组）。 */
+    @SuppressWarnings("unchecked")
+    private static List<Map<String, Object>> condGroups(Object raw) {
+        if (!(raw instanceof List<?> l) || l.isEmpty()) return null;
+        return l.stream().filter(Map.class::isInstance).map(x -> (Map<String, Object>) x).toList();
+    }
+
     /** 条件列表规范化：目标数量对齐；incr_conds 缺失时用 incr_cond 广播。全部为空返回 null（不过滤）。 */
     private static List<List<String>> condsFor(int n, List<List<String>> incrConds, List<String> incrCond) {
         List<List<String>> src = incrConds;
@@ -194,6 +201,8 @@ public class SubmitController {
             if (omitSeq != null && !omitSeq.isBlank()) sb.append(":OMITSEQ=").append(omitSeq.strip());
             if (priSeq != null && !priSeq.isBlank()) sb.append(":PRISEQ=").append(priSeq.strip());
             if (addmod != null && !addmod.isBlank()) sb.append(":ADDMOD=").append(addmod.strip());
+            // 条件对比组（编辑器结构化行）：随内联规则透传，丢失即整个条件路由失效
+            ApiPayloads.appendCondSegments(sb, condGroups(body.get("cond_groups")));
             String delim = str(body.get("delimiter"));
             if (delim != null) sb.append(":DELIM=").append(delim);
             sb.append(":ENCA=").append(strOr(body.get("encoding_a"), "auto"));

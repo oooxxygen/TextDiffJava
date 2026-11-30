@@ -1956,6 +1956,7 @@ const SubmitForm = {
       source_a: "A", source_b: "B",
       key_seq: "", omit_seq: "", pri_seq: "", addmod: "",
       replace_rules_text: "",
+      cond_groups: [],
       batch_config_file: "__all__",
       batch_group: "",
       column_names: [],
@@ -2017,6 +2018,9 @@ const SubmitForm = {
       form.omit_seq = seqToStr(c.omit_columns);
       form.pri_seq = c.pri_seq || "";
       form.addmod = c.addmod || "";
+      // 条件对比组：随配置载入，提交/保存内联透传（否则内联重建的配置行丢失 [] 段，条件路由失效）
+      form.cond_groups = (c.cond_defs || []).map(g => ({ name: g.name || "", cond: g.cond || "",
+        key_seq: g.key_seq || "", omit_seq: g.omit_seq || "", ignore_seq: g.ignore_seq || "" }));
       if (c.delimiter) form.delimiter = c.delimiter;
       form.column_names = c.column_names || [];   // 携带列名映射
       form.config_text = "";
@@ -2044,6 +2048,9 @@ const SubmitForm = {
           trailer_prefix: form.trailer_prefix,
           key_seq: form.key_seq, omit_seq: form.omit_seq || null, pri_seq: form.pri_seq || null,
           addmod: form.addmod || null,
+          // 条件对比组：提交页保存到配置同样透传（与配置管理弹窗一致）
+          cond_groups: (form.cond_groups || []).some(g => g && (g.cond || "").trim())
+                       ? form.cond_groups : null,
           column_names: form.column_names && form.column_names.length ? form.column_names : null,
         };
         if (form.replace_rules_text.trim()) body.replace_rules = JSON.parse(form.replace_rules_text);
@@ -2068,6 +2075,8 @@ const SubmitForm = {
         const r = await jpost("/api/parse-config", { config_text: form.config_text });
         form.nickname = r.nickname; form.file_glob = r.file_glob;
         form.key_seq = r.key_seq; form.omit_seq = r.omit_seq;
+        form.cond_groups = (r.cond_defs || []).map(g => ({ name: g.name || "", cond: g.cond || "",
+          key_seq: g.key_seq || "", omit_seq: g.omit_seq || "", ignore_seq: g.ignore_seq || "" }));
         toast.value = "已解析配置串"; setTimeout(() => toast.value = "", 1500);
       } catch (e) { err.value = e.message; }
     }
@@ -2093,6 +2102,9 @@ const SubmitForm = {
         key_seq: form.key_seq || null, omit_seq: form.omit_seq || null,
         pri_seq: form.pri_seq || null,
         addmod: form.addmod || null,
+        // 条件对比组（内联规则显式透传，仅非空条件行）
+        cond_groups: (form.cond_groups || []).filter(g => g && (g.cond || "").trim()).length
+                     ? form.cond_groups : null,
         column_names: (form.column_names && form.column_names.length) ? form.column_names : null,
         label: form.label || null,
         kind: props.ctis ? "ctis" : null,
@@ -2133,6 +2145,8 @@ const SubmitForm = {
             p.key_seq = form.key_seq || null; p.omit_seq = form.omit_seq || null;
             p.pri_seq = form.pri_seq || null;
             p.addmod = form.addmod || null;
+            // 条件对比组：按昵称内联提交时透传（use_all/配置文件路径读配置文件原文，天然携带）
+            if ((form.cond_groups || []).some(g => g && (g.cond || "").trim())) p.cond_groups = form.cond_groups;
             if (!form.key_seq) throw new Error("请填写主键序列（或选择「全部配置」/一个配置文件）");
           }
           // 需求①秒提：不再提交前同步预扫描（此前 /api/batch-preview 全量扫目录是提交卡顿主因）——

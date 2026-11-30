@@ -55,10 +55,15 @@ public class JobController {
             if (j.batchId == null) standaloneRecs.add(j);
             else byBatch.computeIfAbsent(j.batchId, k -> new ArrayList<>()).add(j);
         }
+        // 各分区按运行时间倒序（后运行的排前面）：批次=批次创建时间；单作业=started_at（未启动回落 created_at）
+        List<com.textdiff.store.BatchRecord> bRecs = new ArrayList<>(store.listBatches());
+        bRecs.sort((a, b) -> Long.compare(b.createdAt, a.createdAt));
         List<Map<String, Object>> batches = new ArrayList<>();
-        for (var b : store.listBatches()) {
+        for (var b : bRecs) {
             batches.add(ApiViews.batchStats(b, byBatch.getOrDefault(b.id, List.of()), true));
         }
+        standaloneRecs.sort((a, b) -> Long.compare(
+                b.startedAt > 0 ? b.startedAt : b.createdAt, a.startedAt > 0 ? a.startedAt : a.createdAt));
         List<Map<String, Object>> standalone = new ArrayList<>();
         for (JobRecord j : standaloneRecs) standalone.add(ApiViews.jobBrief(j, store, false, fieldMaps::ownershipGroupOf));
         List<Map<String, Object>> splits = new ArrayList<>();
@@ -71,6 +76,9 @@ public class JobController {
             m.put("summary", s.summary());
             splits.add(m);
         }
+        splits.sort((x, y) -> Long.compare(
+                ((Number) y.getOrDefault("created_at", 0)).longValue(),
+                ((Number) x.getOrDefault("created_at", 0)).longValue()));
         return Map.of("batches", batches, "standalone", standalone, "split_jobs", splits);
     }
 
