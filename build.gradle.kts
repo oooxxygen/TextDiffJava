@@ -6,6 +6,8 @@ plugins {
     java
     id("org.springframework.boot") version "3.3.4"
     id("io.spring.dependency-management") version "1.1.6"
+    // CI 测试抖动重试（Windows runner 杀软/文件锁竞态导致 Files.walk 等间歇性 IOException）
+    id("org.gradle.test-retry") version "1.6.2"
     id("org.beryx.runtime") version "1.13.1"
 }
 
@@ -115,6 +117,13 @@ tasks.withType<Test> {
     doFirst { delete(layout.buildDirectory.dir("test-run")) }
     // 本机 C 盘紧张时，用 TD_TMP 环境变量把测试临时目录（JUnit @TempDir）重定向到大容量盘；CI 不受影响
     System.getenv("TD_TMP")?.let { jvmArgs("-Djava.io.tmpdir=$it") }
+    // 失败重试 1 次：CI Windows runner 上文件类测试（@TempDir + Files.walk 等）会被
+    // 杀毒/文件索引临时锁住，间歇性抛 IOException（9655571/9772f28 两次流水线抖动根因）。
+    // 插件不支持按异常类型过滤，这里对失败用例整体重试一次：确定性失败重试后仍失败，不影响真实回归的检出。
+    retry {
+        maxRetries = 1
+        failOnPassedAfterRetry = false
+    }
 }
 
 // 便携运行时（jlink）模块集
