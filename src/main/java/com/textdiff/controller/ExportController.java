@@ -1,6 +1,7 @@
 package com.textdiff.controller;
 
 import com.textdiff.engine.Status;
+import com.textdiff.export.DiscardColsService;
 import com.textdiff.export.ExportAssembler;
 import com.textdiff.store.JobRecord;
 import com.textdiff.store.JobStore;
@@ -111,9 +112,13 @@ public class ExportController {
     public ResponseEntity<byte[]> exportJobAll(@PathVariable String id) {
         JobRecord job = require(id);
         Path dir = tmpDir().resolve("joball_" + id + "_" + System.nanoTime());
+        // 文件名附带归属组（type_parm.ownership_group），便于分辨同名作业
+        var t = fieldMaps == null ? null : fieldMaps.typeByReport(DiscardColsService.monitorKey(job));
+        String group = t == null || t.ownershipGroup() == null ? "" : t.ownershipGroup().strip();
         List<Path> files = new ArrayList<>(ExportAssembler.writeFullCsv(dir, job, ExportAssembler.ALL));
         files.add(ExportAssembler.writeDiffExcel(dir, job, ExportAssembler.ALL, monitorMap(job)));
-        Path zip = dir.resolve("导出_" + job.id + ".zip");
+        String baseName = ExportAssembler.base(job, group);
+        Path zip = dir.resolve("导出_" + baseName + "_" + job.id + ".zip");
         ExportAssembler.zip(zip, files);
         return zipDownload(zip);
     }

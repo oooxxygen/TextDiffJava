@@ -1,5 +1,6 @@
 package com.textdiff.export;
 
+import com.textdiff.engine.CompareConfig;
 import com.textdiff.engine.RowDiff;
 import com.textdiff.engine.Status;
 
@@ -35,6 +36,22 @@ public final class CsvExporter {
     /** 行的条件对比徽章文案：cond>=0 → COND{n}（n=组序号 1-based）；-1 → 默认（顶层规则兜底组）。 */
     public static String condBadge(int cond) {
         return cond >= 0 ? "COND" + (cond + 1) : "默认";
+    }
+
+    /** 行的条件对比徽章（条件详情版）：{@code COND1（组名：条件文本）}；-1 → {@code 默认（顶层规则兜底）}。 */
+    public static String condBadge(int cond, CompareConfig cfg) {
+        if (cfg == null || !cfg.condEnabled()) return condBadge(cond);
+        return condBadge(cond) + "（" + condText(cond, cfg) + "）";
+    }
+
+    /** 条件组描述：组名 + 条件谓词文本（多字段 AND 用逗号连接）；cond 越界 = 顶层兜底。 */
+    private static String condText(int cond, CompareConfig cfg) {
+        if (cond < 0 || cond >= cfg.condGroups.size()) return "顶层规则兜底";
+        com.textdiff.engine.CondGroup g = cfg.condGroups.get(cond);
+        StringBuilder sb = new StringBuilder();
+        if (g.name() != null && !g.name().isEmpty()) sb.append(g.name()).append("：");
+        sb.append(String.join(",", g.predicates().stream().map(p -> p.toText()).toList()));
+        return sb.toString();
     }
 
     /** 长数字 → ="…" 文本公式（Excel 渲染为文本）；其余原样（escape 转义在拼接时统一处理）。 */
@@ -177,14 +194,29 @@ public final class CsvExporter {
     public static void writeFullRow(BufferedWriter w, RowDiff r, List<String> colNames, int width,
                                     List<com.textdiff.store.JobMeta.DynCol> dyn, String srcA, String srcB)
             throws IOException {
+        writeFullRow(w, r, colNames, width, dyn, srcA, srcB, null);
+    }
+
+    /** 全量 CSV 单行（条件对比详情版）：开启时状态列附带命中的条件组与具体条件（状态｜CONDn（组名：条件））。 */
+    public static void writeFullRow(BufferedWriter w, RowDiff r, List<String> colNames, int width,
+                                    List<com.textdiff.store.JobMeta.DynCol> dyn, String srcA, String srcB,
+                                    CompareConfig cfg) throws IOException {
+        boolean cond = cfg != null && cfg.condEnabled();
         List<String> names = colNames == null ? List.of() : colNames;
         boolean twoSided = Status.DIFF.equals(r.status) && r.diffCols != null && r.diffCols.length > 0;
         if (!twoSided) {
-            writeFullSideRow(w, r, names, width, dyn, statusText(r.status, srcA, srcB), true, true);
+            writeFullSideRow(w, r, names, width, dyn, withCond(r.status, "", srcA, srcB, cond, cfg, r), true, true);
             return;
         }
-        writeFullSideRow(w, r, names, width, dyn, "有差异·" + blankTo(srcA, "A"), true, false);
-        writeFullSideRow(w, r, names, width, dyn, "有差异·" + blankTo(srcB, "B"), false, false);
+        writeFullSideRow(w, r, names, width, dyn, withCond(Status.DIFF, "·" + blankTo(srcA, "A"), srcA, srcB, cond, cfg, r), true, false);
+        writeFullSideRow(w, r, names, width, dyn, withCond(Status.DIFF, "·" + blankTo(srcB, "B"), srcA, srcB, cond, cfg, r), false, false);
+    }
+
+    /** 状态导出名（条件对比详情版）：开启时追加 ｜CONDn（组名：条件），侧别后缀紧随状态词。 */
+    private static String withCond(String status, String side, String srcA, String srcB,
+                                   boolean cond, CompareConfig cfg, RowDiff r) {
+        String base = statusText(status, srcA, srcB) + side;
+        return cond ? base + "｜" + condBadge(r.cond, cfg) : base;
     }
 
     /** 全量 CSV 单侧行：merged=非差异行（A 空回退 B，单方存在即存在侧值）；否则严格取 sideA 侧原值。 */
@@ -272,14 +304,15 @@ public final class CsvExporter {
                                           List<com.textdiff.store.JobMeta.DynCol> dyn,
                                           java.util.Map<Integer, com.textdiff.store.DiscardField> monitor,
                                           String srcA, String srcB) throws IOException {
-        return writeDiffRecRow(w, r, colNames, dyn, monitor, srcA, srcB, false);
+        return writeDiffRecRow(w, r, colNames, dyn, monitor, srcA, srcB, (CompareConfig) null);
     }
 
     /** 条件对比版：开启时在状态与差异明细间写「对比规则」徽章（CONDn / 默认）。 */
     public static boolean writeDiffRecRow(BufferedWriter w, RowDiff r, List<String> colNames,
                                           List<com.textdiff.store.JobMeta.DynCol> dyn,
                                           java.util.Map<Integer, com.textdiff.store.DiscardField> monitor,
-                                          String srcA, String srcB, boolean condEnabled) throws IOException {
+                                          String srcA, String srcB, CompareConfig cfg) throws IOException {
+        boolean condEnabled = cfg != null && cfg.condEnabled();
         String[] parts = diffRecParts(r, colNames, dyn, monitor, srcA, srcB);
         if (parts == null) return false;
         w.write(escape(parts[0]));
@@ -287,7 +320,7 @@ public final class CsvExporter {
         w.write(parts[1]);
         w.write(",");
         if (condEnabled) {
-            w.write(escape(condBadge(r.cond)));
+            w.write(escape(condBadge(r.cond, cfg)));
             w.write(",");
         }
         w.write(escape(parts[2]));
@@ -369,6 +402,14 @@ public final class CsvExporter {
     public static boolean writeDiffRow(BufferedWriter w, RowDiff r, List<String> colNames,
                                        List<com.textdiff.store.JobMeta.DynCol> dyn, boolean condEnabled)
             throws IOException {
+        return writeDiffRow(w, r, colNames, dyn, condEnabled ? new CompareConfig() : null);
+    }
+
+    /** 差异 CSV 单行（条件对比详情版）：对比规则列写 {@code CONDn（组名：条件）}。 */
+    public static boolean writeDiffRow(BufferedWriter w, RowDiff r, List<String> colNames,
+                                       List<com.textdiff.store.JobMeta.DynCol> dyn, CompareConfig cfg)
+            throws IOException {
+        boolean condEnabled = cfg != null && cfg.condEnabled();
         if (!Status.DIFF.equals(r.status) || r.diffCols == null || r.diffCols.length == 0) return false;
         List<String> names = colNames == null ? List.of() : colNames;
         for (int col : r.diffCols) {
@@ -391,7 +432,7 @@ public final class CsvExporter {
             w.write(escape(displayKey(r.key)));
             w.write(',');
             if (condEnabled) {
-                w.write(escape(condBadge(r.cond)));
+                w.write(escape(condBadge(r.cond, cfg)));
                 w.write(',');
             }
             w.write(escape(no));

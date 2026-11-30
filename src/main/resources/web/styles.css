@@ -367,7 +367,9 @@ label.field { font-size: 12px; color: var(--text-soft); font-weight: 600; }
 /* ---------- 配置展览 ---------- */
 .cfg-files { font-size: 12px; color: var(--text-soft); }
 .cfg-files code { background: var(--surface-2); padding: 2px 6px; border-radius: 4px; font-family: var(--mono); }
-.field input[readonly], .field textarea[readonly] { background: var(--surface-2); color: var(--text-soft); cursor: default; }
+/* 只读态明确标识：背景/字色弱化 + 禁止光标（含条件对比组编辑器与面板内所有 readonly 控件） */
+.field input[readonly], .field textarea[readonly], input[readonly], textarea[readonly] { background: var(--surface-2); color: var(--text-soft); cursor: not-allowed; }
+select:disabled { background: var(--surface-2); color: var(--text-soft); cursor: not-allowed; }
 
 /* ---------- AI 建议 ---------- */
 .ai-hint { font-size: 13px; color: var(--text-soft); }

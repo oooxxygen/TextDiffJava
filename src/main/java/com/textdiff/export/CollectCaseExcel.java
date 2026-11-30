@@ -91,6 +91,11 @@ public final class CollectCaseExcel {
      *  批次作业的 nickname/label 可能是「昵称 · 文件名」复合串，与前置文件名重复 → 统一取 configLine
      *  首段裸昵称（与表名列同源），避免文件名出现两遍。 */
     public static String collectBase(JobRecord job) {
+        return collectBase(job, "");
+    }
+
+    /** 归属组版（后台导出）：采集表文件名附带 ownership_group，便于分辨同名作业。 */
+    public static String collectBase(JobRecord job, String ownershipGroup) {
         String fn = fileName(job.fileA);
         if (fn.isEmpty()) fn = fileName(job.fileB);
         String plainNick;
@@ -103,7 +108,10 @@ public final class CollectCaseExcel {
         String base = job.label != null && !job.label.isEmpty() ? job.label : plainNick;
         if (!fn.isEmpty() && base.equals(plainNick + " · " + fn)) base = plainNick; // 复合标签还原
         String joined = (fn.isEmpty() ? "" : fn + "_") + base;
-        return joined.replaceAll("[\\\\/:*?\"<>|]", "_");
+        String safe = joined.replaceAll("[\\\\/:*?\"<>|]", "_");
+        String g = ownershipGroup == null ? "" : ownershipGroup.strip();
+        if (!g.isEmpty() && !safe.contains(g)) return safe + "_归属组" + g.replaceAll("[\\\\/:*?\"<>|]", "_");
+        return safe;
     }
 
     /**
@@ -183,7 +191,7 @@ public final class CollectCaseExcel {
             if (wb != null && dataRows >= SHARD_ROWS) close();
             newShard();
             // 条件对比开启时差异内容前置规则标识（CONDn / 默认），不新增列
-            String condPre = cfg.condEnabled() ? CsvExporter.condBadge(row.cond) + "：" : "";
+            String condPre = cfg.condEnabled() ? CsvExporter.condBadge(row.cond, cfg) + "：" : "";
             if (Status.DIFF.equals(row.status)) {
                 for (int col : row.diffCols) {
                     if (dataRows >= SHARD_ROWS) close();
@@ -332,7 +340,7 @@ public final class CollectCaseExcel {
                              String cmpBatch, String cmpRound, String bank, String fileType,
                              String date, String nick, String type, String team, String srcA, String srcB) {
         // 条件对比开启时差异内容前置规则标识（CONDn / 默认），不新增列
-        String condPre = cfg.condEnabled() ? CsvExporter.condBadge(row.cond) + "：" : "";
+        String condPre = cfg.condEnabled() ? CsvExporter.condBadge(row.cond, cfg) + "：" : "";
         if (Status.DIFF.equals(row.status)) {
             for (int col : row.diffCols) {
                 Row r = sheet.createRow(cursor[0]++);

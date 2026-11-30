@@ -68,16 +68,21 @@ public final class ExportAssembler {
      * 自动生成任务的主要 OOM 源。各分片表头列宽按整批统一（先流式扫一遍取最大栏位数）。
      */
     public static List<Path> writeFullCsv(Path dir, JobRecord job, Predicate<RowDiff> filter) {
+        return writeFullCsv(dir, base(job), job, filter);
+    }
+
+    /** 显式基名版（后台导出：文件名附带归属组）。 */
+    public static List<Path> writeFullCsv(Path dir, String baseName, JobRecord job, Predicate<RowDiff> filter) {
         CompareConfig cfg = compareConfig(job);
         List<com.textdiff.store.JobMeta.DynCol> dyn = dynCols(job);
         int width = scanFullWidth(job, filter);
-        return streamCsv(dir, base(job), "_全量.csv", job, filter,
+        return streamCsv(dir, baseName, "_全量.csv", job, filter,
                 new PartedRowWriter() {
                     @Override public void header(java.io.BufferedWriter w) throws java.io.IOException {
                         CsvExporter.writeFullHeader(w, cfg.columnNames, width, dyn);
                     }
                     @Override public boolean row(java.io.BufferedWriter w, RowDiff r) throws java.io.IOException {
-                        CsvExporter.writeFullRow(w, r, cfg.columnNames, width, dyn, cfg.sourceA, cfg.sourceB);
+                        CsvExporter.writeFullRow(w, r, cfg.columnNames, width, dyn, cfg.sourceA, cfg.sourceB, cfg);
                         return true;
                     }
                 });
@@ -100,7 +105,7 @@ public final class ExportAssembler {
                     }
                     @Override public boolean row(java.io.BufferedWriter w, RowDiff r) throws java.io.IOException {
                         return CsvExporter.writeDiffRecRow(w, r, cfg.columnNames, dyn, monitor,
-                                cfg.sourceA, cfg.sourceB, cfg.condEnabled());
+                                cfg.sourceA, cfg.sourceB, cfg);
                     }
                 });
     }
@@ -117,7 +122,13 @@ public final class ExportAssembler {
      */
     public static Path writeDiffExcel(Path dir, JobRecord job, Predicate<RowDiff> filter,
                                       java.util.Map<Integer, com.textdiff.store.DiscardField> monitor) {
-        Path out = dir.resolve(base(job) + "_差异对比.xlsx");
+        return writeDiffExcel(dir, base(job), job, filter, monitor);
+    }
+
+    /** 显式基名版（后台导出：文件名附带归属组）。 */
+    public static Path writeDiffExcel(Path dir, String baseName, JobRecord job, Predicate<RowDiff> filter,
+                                      java.util.Map<Integer, com.textdiff.store.DiscardField> monitor) {
+        Path out = dir.resolve(baseName + "_差异对比.xlsx");
         return DiffDetailExcel.write(out, job, filter, monitor);
     }
 
@@ -135,7 +146,7 @@ public final class ExportAssembler {
                         CsvExporter.writeDiffHeader(w, cfg.sourceA, cfg.sourceB, cfg.condEnabled());
                     }
                     @Override public boolean row(java.io.BufferedWriter w, RowDiff r) throws java.io.IOException {
-                        return CsvExporter.writeDiffRow(w, r, names, dyn, cfg.condEnabled());
+                        return CsvExporter.writeDiffRow(w, r, names, dyn, cfg);
                     }
                 });
     }
@@ -218,6 +229,14 @@ public final class ExportAssembler {
     public static String base(JobRecord job) {
         String name = job.label != null && !job.label.isEmpty() ? job.label : job.nickname;
         return name.replaceAll("[\\\\/:*?\"<>|]", "_");
+    }
+
+    /** 基名 + 归属组后缀（type_parm.ownership_group）：后台导出文件名附带，便于分辨同名作业；空组/已含组名原样返回。 */
+    public static String base(JobRecord job, String ownershipGroup) {
+        String b = base(job);
+        String g = ownershipGroup == null ? "" : ownershipGroup.strip();
+        if (g.isEmpty() || b.contains(g)) return b;
+        return b + "_归属组" + g.replaceAll("[\\\\/:*?\"<>|]", "_");
     }
 
     /** 多个 CSV 打包 ZIP（条目名 UTF-8）。 */

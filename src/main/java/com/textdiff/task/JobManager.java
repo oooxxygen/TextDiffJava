@@ -232,7 +232,7 @@ public final class JobManager implements AutoCloseable {
                 System.err.println("[batch] " + batch.id + " 建档失败: " + e);
                 batch.prepareState = BatchRecord.PREPARE_FAILED;
                 batch.prepareError = e.getMessage() != null ? e.getMessage() : e.toString();
-                store.saveBatch(batch);
+                savePrepareResult(batch);
             }
         });
         return batch;
@@ -347,18 +347,35 @@ public final class JobManager implements AutoCloseable {
         batch.missingFiles = missingFiles;
         batch.jobCount = jobCount;
         batch.prepareState = BatchRecord.READY;
-        store.saveBatch(batch);
+        savePrepareResult(batch);
         System.out.println("[batch] " + batch.id + " 建档完成：" + jobCount + " 个作业");
     }
 
     /** 建档进度落盘（批次页动态刷新）；批次已被删除时静默停止派发。 */
     private void saveProgress(BatchRecord batch, int jobCount) {
-        batch.jobCount = jobCount;
         try {
-            store.saveBatch(batch);
+            // 以库内最新记录为基：建档线程的 batch 是提交时的引用副本，直接回写会覆盖
+            // 用户在建档/运行期间改的标签等页面侧字段（作业列表「改标签后显示旧标签」的根因）
+            BatchRecord fresh = store.getBatch(batch.id);
+            if (fresh == null) return; // 批次已删除：静默停止派发
+            fresh.jobCount = jobCount;
+            store.saveBatch(fresh);
         } catch (RuntimeException e) {
             // 进度快照失败不阻断建档，终态仍会尝试落盘
         }
+    }
+
+    /** 建档结果落盘：以库内最新记录为基（保留用户并发修改的标签/锁定等），仅覆写建档相关字段。 */
+    private void savePrepareResult(BatchRecord prepared) {
+        BatchRecord fresh = store.getBatch(prepared.id);
+        if (fresh == null) fresh = prepared;
+        fresh.noRuleFiles = prepared.noRuleFiles;
+        fresh.missingFiles = prepared.missingFiles;
+        fresh.extractFailed = prepared.extractFailed;
+        fresh.jobCount = prepared.jobCount;
+        fresh.prepareState = prepared.prepareState;
+        fresh.prepareError = prepared.prepareError;
+        store.saveBatch(fresh);
     }
 
     private JobRecord newJob(BatchRecord batch, CompareConfig cfg, String configLine, String kind,

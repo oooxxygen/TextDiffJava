@@ -317,8 +317,13 @@ public final class TaskManager implements AutoCloseable {
     private List<Path> runExport(JobRecord job) throws Exception {
         Path dir = exportDir(job);
         Files.createDirectories(dir);
-        List<Path> out = new java.util.ArrayList<>(ExportAssembler.writeFullCsv(dir, job, ExportAssembler.ALL));
-        out.add(ExportAssembler.writeDiffExcel(dir, job, ExportAssembler.ALL, null));
+        // 归属组（type_parm.ownership_group）：导出文件名附带，便于分辨同名作业
+        var t0 = aiFieldMaps == null ? null
+                : aiFieldMaps.typeByReport(com.textdiff.export.DiscardColsService.monitorKey(job));
+        String group = t0 == null || t0.ownershipGroup() == null ? "" : t0.ownershipGroup().strip();
+        String baseName = com.textdiff.export.ExportAssembler.base(job, group);
+        List<Path> out = new java.util.ArrayList<>(com.textdiff.export.ExportAssembler.writeFullCsv(dir, baseName, job, ExportAssembler.ALL));
+        out.add(com.textdiff.export.ExportAssembler.writeDiffExcel(dir, baseName, job, ExportAssembler.ALL, null));
         long caseRows = (long) job.diffCount + job.onlyACount + job.onlyBCount;
         if (caseRows <= 0 && job.diffCount < 0) { // 旧记录无完成快照 → 回退 meta.json
             JobMeta meta = ResultFiles.readMeta(Path.of(job.resultDir == null ? "" : job.resultDir));
@@ -326,12 +331,10 @@ public final class TaskManager implements AutoCloseable {
         }
         if (caseRows > 0) {
             var batch = job.batchId == null || job.batchId.isBlank() ? null : store.getBatch(job.batchId);
-            var t = aiFieldMaps == null ? null
-                    : aiFieldMaps.typeByReport(com.textdiff.export.DiscardColsService.monitorKey(job));
-            String parmType = t == null || t.parmReportType() == null ? "" : t.parmReportType();
-            String team = t == null || t.ownershipGroup() == null ? "" : t.ownershipGroup();
+            String parmType = t0 == null || t0.parmReportType() == null ? "" : t0.parmReportType();
+            String team = t0 == null || t0.ownershipGroup() == null ? "" : t0.ownershipGroup();
             out.addAll(com.textdiff.export.CollectCaseExcel.writeSharded(dir,
-                    com.textdiff.export.CollectCaseExcel.collectBase(job), job, batch, parmType, team));
+                    com.textdiff.export.CollectCaseExcel.collectBase(job, group), job, batch, parmType, team));
         }
         return out;
     }

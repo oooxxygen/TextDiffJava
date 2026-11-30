@@ -176,7 +176,7 @@ public final class DiffDetailExcel {
                 int ci = 0;
                 row0.createCell(ci++).setCellValue(parts[0]);
                 row0.createCell(ci++).setCellValue(parts[1]);
-                if (cond) row0.createCell(ci++).setCellValue(CsvExporter.condBadge(row.cond));
+                if (cond) row0.createCell(ci++).setCellValue(CsvExporter.condBadge(row.cond, cfg));
                 row0.createCell(ci).setCellValue(parts[2]);
             });
         }
