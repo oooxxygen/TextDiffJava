@@ -251,6 +251,19 @@ public class ConfigController {
         if (priSeq != null && !priSeq.isBlank()) sb.append(":PRISEQ=").append(priSeq.strip());
         String addmod = str(body.get("addmod"));
         if (addmod != null && !addmod.isBlank()) sb.append(":ADDMOD=").append(addmod.strip());
+        // 条件对比组（[] 段）：请求显式携带 cond_groups（可空数组=清空）→ 追加条件段；未携带 → 沿用现值
+        Object condBody = body.get("cond_groups");
+        if (condBody instanceof List<?> gl) {
+            List<Map<String, Object>> groups = new ArrayList<>();
+            for (Object o : gl) {
+                if (o instanceof Map<?, ?> mm) {
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> gm = (Map<String, Object>) mm;
+                    groups.add(gm);
+                }
+            }
+            ApiPayloads.appendCondSegments(sb, groups);
+        }
         // 现有同名配置保留其 ignore/replace 扩展字段；COLS/PRISEQ/ADDMOD 请求未带时沿用现值
         // （沿用优先取目标文件中的同规则，其次任意文件——跨文件同名规则互不覆盖，仅取值兜底）
         CompareConfig existing = findConfigIn(target, nickname.strip());
@@ -268,6 +281,9 @@ public class ConfigController {
             }
             if ((addmod == null || addmod.isBlank()) && !existing.incrFields.isEmpty()) {
                 parsed.incrFields = existing.incrFields;
+            }
+            if (condBody == null && !existing.condGroups.isEmpty()) {
+                parsed.condGroups = existing.condGroups; // 旧客户端/未带条件段字段 → 保留既有条件组
             }
         }
         if (colNames != null && !colNames.isEmpty()) parsed.columnNames = colNames;

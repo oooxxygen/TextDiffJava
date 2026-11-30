@@ -88,9 +88,14 @@ public final class Rules {
         }
     }
 
-    /** 解析单行配置为 CompareConfig（兼容最小基线与扩展全字段两种文本）。 */    public static CompareConfig parseLegacy(String text, String delimiter, String trailerPrefix) {
+    /** 解析单行配置为 CompareConfig（兼容最小基线与扩展全字段两种文本）。 */
+    public static CompareConfig parseLegacy(String text, String delimiter, String trailerPrefix) {
         text = text.strip();
         if (text.startsWith("=>")) text = text.substring(2).strip();
+
+        // 先剥尾部 [] 条件对比段（组内含 @ 区别于 glob 字符类 []），再按既有令牌语法解析基线行
+        CondSplit cond = splitCondSegments(text);
+        text = cond.base();
 
         String[] pieces = TOKEN_SPLIT.split(text, -1);
         String[] head = pieces[0].split(":", -1);
@@ -130,7 +135,121 @@ public final class Rules {
                 default -> { /* MTIME 等忽略 */ }
             }
         }
+        for (String seg : cond.groups()) cfg.condGroups.add(parseCondGroup(seg));
+        if (cfg.condGroups.size() > COND_GROUP_CAP) {
+            throw new IllegalArgumentException("条件对比组数量超上限 " + COND_GROUP_CAP + ": " + cfg.condGroups.size());
+        }
         return cfg;
+    }
+
+    /** 条件对比组数软上限（每桶独立 KeyIndex，过多组放大内存/对比开销）。 */
+    public static final int COND_GROUP_CAP = 20;
+
+    private record CondSplit(String base, List<String> groups) {}
+
+    /**
+     * 剥离顶层 {@code [组名@条件:覆盖令牌;…]} 条件段：括号深度计数定位成对顶层组（组值可含
+     * 平衡的方括号，如正则字符类 {@code [0-9]}）；成对括号组内容含 @ 才视为条件段，其余
+     * （glob 字符类、未闭合括号）原样保留进基线行。
+     */
+    private static CondSplit splitCondSegments(String text) {
+        List<String> groups = new ArrayList<>();
+        StringBuilder base = new StringBuilder(text.length());
+        int depth = 0, start = -1;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == '[') {
+                if (depth == 0) start = i;
+                depth++;
+            } else if (c == ']') {
+                depth--;
+                if (depth < 0) { // 基线中的孤立 ']'（如 glob a]b）按字面量保留
+                    depth = 0;
+                    start = -1;
+                    base.append(c);
+                    continue;
+                }
+                if (depth == 0 && start >= 0) {
+                    String seg = text.substring(start + 1, i);
+                    if (seg.indexOf('@') >= 0) {
+                        groups.add(seg);
+                    } else {
+                        base.append(text, start, i + 1);
+                    }
+                    start = -1;
+                    continue;
+                }
+            }
+            if (depth == 0) base.append(c);
+        }
+        if (depth > 0 && start >= 0) base.append(text, start, text.length()); // 未闭合 '[' 原样保留
+        return new CondSplit(base.toString(), groups);
+    }
+
+    /** 覆盖段起点：组内「条件:覆盖令牌」的切分锚（KEYSEQ/KEY/OMITSEQ/IGNORESEQ 首现处，正则体内冒号不受影响）。 */
+    private static final Pattern COND_OVERRIDE_ANCHOR =
+            Pattern.compile(":(KEYSEQ|KEY|OMITSEQ|IGNORESEQ)=");
+
+    /** 解析单条件段：{@code 组名@条件1,条件2:KEY=..;OMITSEQ=..;IGNORESEQ=..}。 */
+    private static CondGroup parseCondGroup(String seg) {
+        int at = seg.indexOf('@');
+        if (at < 0) {
+            throw new IllegalArgumentException("条件段缺少 @（应为 组名@条件:覆盖令牌）: [" + seg + "]");
+        }
+        String name = seg.substring(0, at).strip();
+        String rest = seg.substring(at + 1);
+        java.util.regex.Matcher m = COND_OVERRIDE_ANCHOR.matcher(rest);
+        if (!m.find()) {
+            throw new IllegalArgumentException(
+                    "条件段缺少覆盖令牌（应为 组名@条件:KEY=..或:OMITSEQ=..或:IGNORESEQ=..）: [" + seg + "]");
+        }
+        String condPart = rest.substring(0, m.start());
+        String overridePart = rest.substring(m.start() + 1); // 越过 ':'——首个覆盖令牌带键名（KEY=..）
+        List<CondPredicate> preds = new ArrayList<>();
+        for (String p : condPart.split(",", -1)) {
+            if (!p.isBlank()) preds.add(CondPredicate.parse(p.strip()));
+        }
+        if (preds.isEmpty()) {
+            throw new IllegalArgumentException("条件段无条件谓词: [" + seg + "]");
+        }
+        List<Integer> key = null, omit = null, ign = null;
+        for (String tok : overridePart.split(";")) {
+            tok = tok.strip();
+            if (tok.isEmpty()) continue;
+            int eq = tok.indexOf('=');
+            if (eq <= 0) {
+                throw new IllegalArgumentException("条件组覆盖令牌格式错误（应为 KEY=..）: " + tok);
+            }
+            String k = tok.substring(0, eq).strip().toUpperCase();
+            String v = tok.substring(eq + 1).strip();
+            try {
+                switch (k) {
+                    case "KEYSEQ", "KEY" -> key = parseSeq(v);
+                    case "OMITSEQ" -> omit = parseSeq(v); // 组内仅数字列；CTIS 子字段标签不支持
+                    case "IGNORESEQ" -> ign = parseSeq(v);
+                    default -> throw new IllegalArgumentException(
+                            "条件组内不允许令牌: " + k + "（仅 KEY/KEYSEQ/OMITSEQ/IGNORESEQ）");
+                }
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("条件组令牌值非法（组内不支持 CTIS 子字段标签）: " + tok);
+            }
+        }
+        return new CondGroup(name, List.copyOf(preds), key, omit, ign);
+    }
+
+    /** 条件组 → 配置行 {@code [组名@条件:覆盖令牌;…]} 段（parseLegacy 往返无损）。 */
+    public static String condGroupText(CondGroup g) {
+        StringBuilder sb = new StringBuilder("[");
+        sb.append(g.name() == null ? "" : g.name()).append('@');
+        List<String> preds = new ArrayList<>();
+        for (CondPredicate p : g.predicates()) preds.add(p.toText());
+        sb.append(String.join(",", preds)).append(':');
+        List<String> ovr = new ArrayList<>();
+        if (g.keyColumns() != null) ovr.add("KEY=" + seq1based(g.keyColumns()));
+        if (g.omitColumns() != null) ovr.add("OMITSEQ=" + seq1based(g.omitColumns()));
+        if (g.ignoreColumns() != null) ovr.add("IGNORESEQ=" + seq1based(g.ignoreColumns()));
+        sb.append(String.join(";", ovr)).append(']');
+        return sb.toString();
     }
 
     /** CompareConfig -> 文本行（1-based 序列）。full=true 追加扩展全字段。 */
@@ -159,7 +278,14 @@ public final class Rules {
             if (cfg.priSeqSet) parts.add("PRISEQ=" + cfg.priSeq); // 仅显式配置写回（缺省 5 不落行）
             if (!cfg.incrFields.isEmpty()) parts.add("ADDMOD=" + addmod1based(cfg.incrFields));
         }
-        return String.join(":", parts);
+        String line = String.join(":", parts);
+        // 条件对比段随规则身份回写（不受 full 开关裁剪，配置行往返无损）
+        if (cfg.condGroups != null && !cfg.condGroups.isEmpty()) {
+            StringBuilder sb = new StringBuilder(line);
+            for (CondGroup g : cfg.condGroups) sb.append(condGroupText(g));
+            line = sb.toString();
+        }
+        return line;
     }
 
     public static CompareConfig parseConfigFile(Path path, String delimiter, String trailerPrefix)

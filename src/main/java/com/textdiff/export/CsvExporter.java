@@ -32,6 +32,11 @@ public final class CsvExporter {
         return key == null ? "" : key.replace(com.textdiff.engine.Rules.KEY_SEP, ":");
     }
 
+    /** 行的条件对比徽章文案：cond>=0 → COND{n}（n=组序号 1-based）；-1 → 默认（顶层规则兜底组）。 */
+    public static String condBadge(int cond) {
+        return cond >= 0 ? "COND" + (cond + 1) : "默认";
+    }
+
     /** 长数字 → ="…" 文本公式（Excel 渲染为文本）；其余原样（escape 转义在拼接时统一处理）。 */
     static String excelSafe(String v) {
         if (v == null || v.isEmpty() || !LONG_DIGITS.matcher(v).matches()) return v;
@@ -223,14 +228,26 @@ public final class CsvExporter {
 
     /** 差异 CSV 表头（来源名替换版）：键值,栏位号,栏位名,{srcA}值,{srcB}值。 */
     public static void writeDiffHeader(BufferedWriter w, String srcA, String srcB) throws IOException {
-        w.write("键值,栏位号,栏位名," + blankTo(srcA, "A") + "值," + blankTo(srcB, "B") + "值\r\n");
+        writeDiffHeader(w, srcA, srcB, false);
+    }
+
+    /** 差异 CSV 表头（条件对比版）：开启时在差异栏位列前插入「对比规则」列（仅开启条件对比的作业）。 */
+    public static void writeDiffHeader(BufferedWriter w, String srcA, String srcB, boolean condEnabled)
+            throws IOException {
+        w.write("键值" + (condEnabled ? ",对比规则" : "") + ",栏位号,栏位名,"
+                + blankTo(srcA, "A") + "值," + blankTo(srcB, "B") + "值\r\n");
     }
 
     // ---- 差异 CSV（整合格式）：一条差异记录一行，全部差异栏位合并进差异明细 ----
 
     /** 差异 CSV（整合版）表头：键值,状态,差异明细。 */
     public static void writeDiffRecHeader(BufferedWriter w) throws IOException {
-        w.write("键值,状态,差异明细\r\n");
+        writeDiffRecHeader(w, false);
+    }
+
+    /** 差异 CSV（整合版）表头（条件对比版）：开启时状态与差异明细间插入「对比规则」列。 */
+    public static void writeDiffRecHeader(BufferedWriter w, boolean condEnabled) throws IOException {
+        w.write("键值,状态" + (condEnabled ? ",对比规则" : "") + ",差异明细\r\n");
     }
 
     /**
@@ -255,12 +272,24 @@ public final class CsvExporter {
                                           List<com.textdiff.store.JobMeta.DynCol> dyn,
                                           java.util.Map<Integer, com.textdiff.store.DiscardField> monitor,
                                           String srcA, String srcB) throws IOException {
+        return writeDiffRecRow(w, r, colNames, dyn, monitor, srcA, srcB, false);
+    }
+
+    /** 条件对比版：开启时在状态与差异明细间写「对比规则」徽章（CONDn / 默认）。 */
+    public static boolean writeDiffRecRow(BufferedWriter w, RowDiff r, List<String> colNames,
+                                          List<com.textdiff.store.JobMeta.DynCol> dyn,
+                                          java.util.Map<Integer, com.textdiff.store.DiscardField> monitor,
+                                          String srcA, String srcB, boolean condEnabled) throws IOException {
         String[] parts = diffRecParts(r, colNames, dyn, monitor, srcA, srcB);
         if (parts == null) return false;
         w.write(escape(parts[0]));
         w.write(",");
         w.write(parts[1]);
         w.write(",");
+        if (condEnabled) {
+            w.write(escape(condBadge(r.cond)));
+            w.write(",");
+        }
         w.write(escape(parts[2]));
         w.write("\r\n");
         return true;
@@ -336,9 +365,10 @@ public final class CsvExporter {
         return writeDiffRow(w, r, colNames, null);
     }
 
-    /** 差异 CSV 单行（CTIS 版）：虚拟子列 栏位号=短标签（107-1B）、栏位名=完整列名、值取自行级 dyn。 */
+    /** 差异 CSV 单行（条件对比版）：开启时键值后写「对比规则」徽章列。 */
     public static boolean writeDiffRow(BufferedWriter w, RowDiff r, List<String> colNames,
-                                       List<com.textdiff.store.JobMeta.DynCol> dyn) throws IOException {
+                                       List<com.textdiff.store.JobMeta.DynCol> dyn, boolean condEnabled)
+            throws IOException {
         if (!Status.DIFF.equals(r.status) || r.diffCols == null || r.diffCols.length == 0) return false;
         List<String> names = colNames == null ? List.of() : colNames;
         for (int col : r.diffCols) {
@@ -360,6 +390,10 @@ public final class CsvExporter {
             }
             w.write(escape(displayKey(r.key)));
             w.write(',');
+            if (condEnabled) {
+                w.write(escape(condBadge(r.cond)));
+                w.write(',');
+            }
             w.write(escape(no));
             w.write(',');
             w.write(escape(name));
@@ -370,6 +404,12 @@ public final class CsvExporter {
             w.write("\r\n");
         }
         return true;
+    }
+
+    /** 差异 CSV 单行（CTIS 版）：虚拟子列 栏位号=短标签（107-1B）、栏位名=完整列名、值取自行级 dyn。 */
+    public static boolean writeDiffRow(BufferedWriter w, RowDiff r, List<String> colNames,
+                                       List<com.textdiff.store.JobMeta.DynCol> dyn) throws IOException {
+        return writeDiffRow(w, r, colNames, dyn, false);
     }
 
     public static String escape(String v) {

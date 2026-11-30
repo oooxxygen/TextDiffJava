@@ -449,6 +449,7 @@ BUSINESS_SOURCE
 - 对比主键：KEYSEQ={{keySeq}}，{{keyColumnsDesc}}
 - 跳过栏位：OMITSEQ={{omitSeq}}，{{omitColumnsDesc}}
 - 分隔符：{{delimiter}}
+{{condGroupsDesc}}
 
 ### 条数与差异概况
 

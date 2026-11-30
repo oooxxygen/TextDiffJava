@@ -30,6 +30,13 @@ public final class CompareConfig {
     public List<Integer> incrFields = new ArrayList<>();
     /** 子字段跳过标签（如 "107-1B"：父栏位 colSeq=107 的 1B 子字段不比对；存原样大小写，匹配时忽略大小写）。 */
     public Set<String> omitSubLabels = new LinkedHashSet<>();
+    /** 条件对比组（配置行尾部 [] 段；空 = 未开启条件对比，行为与既有完全一致）。 */
+    public List<CondGroup> condGroups = new ArrayList<>();
+
+    /** 是否开启条件对比（存在至少一个条件组）。 */
+    public boolean condEnabled() {
+        return condGroups != null && !condGroups.isEmpty();
+    }
 
     /** 比对时需要跳过的列集合（omit ∪ ignore）。子字段跳过单独由 {@link #omitSubLabels()} 携带，不并入列级跳过。 */
     public Set<Integer> skipSet() {

@@ -240,6 +240,7 @@ public final class PromptRenderer {
         ph.put("keyColumnsDesc", describeCols(cfg.keyColumns, names));
         ph.put("omitColumnsDesc", describeCols(cfg.omitColumns, names));
         ph.put("delimiter", cfg.delimiter);
+        ph.put("condGroupsDesc", condGroupsDesc(cfg, summary));
         ph.put("fieldAttributes", fieldAttributeTable(job, fieldMaps, budget));
 
         StringBuilder tt = new StringBuilder();
@@ -378,6 +379,48 @@ public final class PromptRenderer {
             out = out.replace("{{" + e.getKey() + "}}", e.getValue());
         }
         return out;
+    }
+
+    /**
+     * 条件对比说明段（prompt 占位符）：开启时列出各组条件 + 覆盖规则（继承合并后 1-based）+ 行数/差异分布，
+     * 并说明跨组单方差异语义——AI 才能正确解读「同一作业内主键随组变化」与「条件字段值漂移导致的单方记录」。
+     * 未开启返回空串（模板占位处零占位）。
+     */
+    static String condGroupsDesc(CompareConfig cfg, Summary summary) {
+        if (cfg == null || !cfg.condEnabled()) return "";
+        StringBuilder sb = new StringBuilder("\n### 条件对比说明\n\n")
+                .append("本作业开启了条件对比：数据行按条件谓词路由到不同对比规则（组内主键/跳过栏位不同），")
+                .append("未命中任何条件的行走顶层默认规则——同一作业内不同行的主键可能不同，属预期行为。\n")
+                .append("条件谓词按各自侧的值独立求值：同一记录若两侧条件字段值不同会落入不同组、无法配对，")
+                .append("各自计入「仅本侧存在」——分析此类单方记录时注意条件字段值漂移的可能。\n\n");
+        for (int g = 0; g < cfg.condGroups.size(); g++) {
+            com.textdiff.engine.CondGroup grp = cfg.condGroups.get(g);
+            sb.append("- **COND").append(g + 1).append("**");
+            if (grp.name() != null && !grp.name().isEmpty()) sb.append("（").append(grp.name()).append("）");
+            sb.append("：条件 ");
+            for (int i = 0; i < grp.predicates().size(); i++) {
+                if (i > 0) sb.append(" 且 ");
+                sb.append('`').append(grp.predicates().get(i).toText()).append('`');
+            }
+            sb.append("；KEYSEQ=").append(ApiSeq.seq1based(
+                    grp.keyColumns() != null ? grp.keyColumns() : cfg.keyColumns));
+            java.util.List<Integer> omit = grp.omitColumns() != null ? grp.omitColumns() : cfg.omitColumns;
+            java.util.List<Integer> ign = grp.ignoreColumns() != null ? grp.ignoreColumns() : cfg.ignoreColumns;
+            if (omit != null && !omit.isEmpty()) sb.append("；OMITSEQ=").append(ApiSeq.seq1based(omit));
+            if (ign != null && !ign.isEmpty()) sb.append("；IGNORESEQ=").append(ApiSeq.seq1based(ign));
+            if (summary != null && g < summary.condStats.size()) {
+                Summary.CondStat st = summary.condStats.get(g);
+                sb.append("（").append("A侧行 ").append(st.aRows()).append("，差异 ").append(st.diff())
+                        .append("，仅A ").append(st.onlyA()).append("，仅B ").append(st.onlyB()).append("）");
+            }
+            sb.append('\n');
+        }
+        if (summary != null && !summary.condStats.isEmpty()) {
+            Summary.CondStat def = summary.condStats.get(summary.condStats.size() - 1);
+            sb.append("- **默认**（顶层规则兜底）：KEYSEQ=").append(ApiSeq.seq1based(cfg.keyColumns))
+                    .append("（A侧行 ").append(def.aRows()).append("，差异 ").append(def.diff()).append("）\n");
+        }
+        return sb.toString();
     }
 
     /**

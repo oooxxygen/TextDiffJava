@@ -182,6 +182,8 @@ public final class CollectCaseExcel {
                  String fileType, String date, String nick, String type, String team, String srcA, String srcB) {
             if (wb != null && dataRows >= SHARD_ROWS) close();
             newShard();
+            // 条件对比开启时差异内容前置规则标识（CONDn / 默认），不新增列
+            String condPre = cfg.condEnabled() ? CsvExporter.condBadge(row.cond) + "：" : "";
             if (Status.DIFF.equals(row.status)) {
                 for (int col : row.diffCols) {
                     if (dataRows >= SHARD_ROWS) close();
@@ -206,7 +208,7 @@ public final class CollectCaseExcel {
                         r.createCell(8).setCellValue(col + 1);
                     }
                     text(r, 9, ERR_FIELD_MISMATCH);
-                    text(r, 10, srcA + "：" + aVal + PROBLEM_SEP + srcB + "：" + bVal);
+                    text(r, 10, condPre + srcA + "：" + aVal + PROBLEM_SEP + srcB + "：" + bVal);
                     text(r, 20, caseId());
                 }
             } else {
@@ -226,7 +228,8 @@ public final class CollectCaseExcel {
                 text(r, 13, team);
                 r.createCell(8).setCellValue(0);
                 text(r, 9, sideA ? ERR_B_SIDE_MISSING : ERR_A_SIDE_MISSING);
-                text(r, 10, existSide + "：" + CsvExporter.displayKey(row.key) + PROBLEM_SEP + missSide + "：" + NO_RECORD);
+                text(r, 10, condPre + existSide + "：" + CsvExporter.displayKey(row.key)
+                        + PROBLEM_SEP + missSide + "：" + NO_RECORD);
                 text(r, 20, caseId());
             }
         }
@@ -328,6 +331,8 @@ public final class CollectCaseExcel {
     private static void emit(Sheet sheet, int[] cursor, RowDiff row, CompareConfig cfg,
                              String cmpBatch, String cmpRound, String bank, String fileType,
                              String date, String nick, String type, String team, String srcA, String srcB) {
+        // 条件对比开启时差异内容前置规则标识（CONDn / 默认），不新增列
+        String condPre = cfg.condEnabled() ? CsvExporter.condBadge(row.cond) + "：" : "";
         if (Status.DIFF.equals(row.status)) {
             for (int col : row.diffCols) {
                 Row r = sheet.createRow(cursor[0]++);
@@ -349,7 +354,7 @@ public final class CollectCaseExcel {
                     r.createCell(8).setCellValue(col + 1);
                 }
                 text(r, 9, ERR_FIELD_MISMATCH);
-                text(r, 10, srcA + "：" + aVal + PROBLEM_SEP + srcB + "：" + bVal);
+                text(r, 10, condPre + srcA + "：" + aVal + PROBLEM_SEP + srcB + "：" + bVal);
                 text(r, 20, caseId());
             }
         } else {
@@ -368,7 +373,8 @@ public final class CollectCaseExcel {
             text(r, 13, team);
             r.createCell(8).setCellValue(0);
             text(r, 9, sideA ? ERR_B_SIDE_MISSING : ERR_A_SIDE_MISSING);
-            text(r, 10, existSide + "：" + CsvExporter.displayKey(row.key) + PROBLEM_SEP + missSide + "：" + NO_RECORD);
+            text(r, 10, condPre + existSide + "：" + CsvExporter.displayKey(row.key)
+                    + PROBLEM_SEP + missSide + "：" + NO_RECORD);
             text(r, 20, caseId());
         }
     }

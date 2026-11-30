@@ -252,6 +252,11 @@ public final class ResultFiles {
             if (s.dynCols != null && !s.dynCols.isEmpty()) {
                 m.dynCols = s.dynCols.stream().map(JobMeta.DynCol::new).toList();
             }
+            if (s.condStats != null && !s.condStats.isEmpty()) {
+                m.condGroups = s.condStats.stream()
+                        .map(c -> new JobMeta.CondStat(c.name(), c.aRows(), c.bRows(), c.equal(),
+                                c.diff(), c.onlyA(), c.onlyB())).toList();
+            }
             if (s.trailerFields != null) {
                 m.trailerFields = new java.util.LinkedHashMap<>();
                 for (var e : s.trailerFields.entrySet()) {
@@ -266,15 +271,19 @@ public final class ResultFiles {
     /**
      * RowDiff 的可反序列化 DTO（RowDiff 为 final 字段无默认构造器，Jackson 原生支持 record）。
      * JSONL 行格式即 DTO 格式。dyn = CTIS 动态栏位子值（可空）。
+     * cond = 条件对比组序号（0-based；null = 兜底默认组或未开启条件对比，旧 JSONL 无此字段同为 null）。
      */
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
     record RowDto(String key, String status, String section, String[] aCols, String[] bCols, int[] diffCols,
-                  String aRaw, String bRaw, List<com.textdiff.engine.DynExpand.Val> dyn) {
+                  String aRaw, String bRaw, List<com.textdiff.engine.DynExpand.Val> dyn, Integer cond) {
         static RowDto of(RowDiff r) {
-            return new RowDto(r.key, r.status, r.section, r.aCols, r.bCols, r.diffCols, r.aRaw, r.bRaw, r.dyn);
+            return new RowDto(r.key, r.status, r.section, r.aCols, r.bCols, r.diffCols, r.aRaw, r.bRaw, r.dyn,
+                    r.cond >= 0 ? r.cond : null);
         }
 
         RowDiff toRowDiff() {
-            return new RowDiff(key, status, section, aCols, bCols, diffCols, aRaw, bRaw, dyn);
+            return new RowDiff(key, status, section, aCols, bCols, diffCols, aRaw, bRaw, dyn,
+                    cond == null ? -1 : cond);
         }
     }
 

@@ -269,6 +269,8 @@ label.field { font-size: 12px; color: var(--text-soft); font-weight: 600; }
 .tag.equal { background: var(--eq-bar); color: #fff; }
 .tag.diff { background: var(--diff-bar); color: #fff; }
 .tag.unmatched_a, .tag.unmatched_b { background: #6e7781; color: #fff; }
+/* 条件对比徽章：CONDn / 默认（悬浮展示该组规则与行数分布） */
+.tag.cond-badge { background: #EDE7F6; color: #5E35B1; border: 1px solid #D1C4E9; cursor: help; }
 
 /* 行主序对照网格：同一行的 字段/A/B 三格在同一网格行内 → 等高对齐；超长内容格内横向滚动 */
 .rec-body { padding: 0; background: var(--surface); }
@@ -880,3 +882,13 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .ro-banner .ro-banner-row { font-size: 13.5px; color: var(--warning, #b45309); }
 .ro-banner .ro-banner-row b { color: inherit; }
 .mini-btn.btn-disabled { opacity: .45; cursor: not-allowed; }
+
+/* 条件对比组编辑器（配置管理弹窗） */
+.cond-groups-editor { margin-top: 12px; border: 1px solid var(--rule, #E3E1DA); border-radius: 6px; padding: 10px 12px; background: #FAFAF7; }
+.cond-groups-editor .cge-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.cge-row { display: flex; align-items: center; gap: 6px; margin: 6px 0; flex-wrap: wrap; }
+.cge-badge { flex: none; font-size: 11px; font-weight: 700; color: #5E35B1; background: #EDE7F6; border: 1px solid #D1C4E9; border-radius: 9px; padding: 2px 8px; min-width: 52px; text-align: center; }
+.cge-name { width: 110px; }
+.cge-cond { flex: 1 1 260px; min-width: 200px; }
+.cge-seq { width: 110px; }
+.cge-row input { padding: 5px 8px; border: 1px solid #D5D3CC; border-radius: 4px; font-size: 12.5px; }

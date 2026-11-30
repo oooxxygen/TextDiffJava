@@ -140,6 +140,10 @@ public final class Comparator {
     /**
      * 带子字段跳过版：omitSubLabels（如 "107-1B"，匹配忽略大小写）命中的子字段在对比中被屏蔽——
      * 不比较、不进 diff、不注册虚拟列；父栏位其余子字段正常比对。null/空 = 无跳过。
+     *
+     * <p>条件对比路由（config.condGroups 非空时启用）：解析转码后的行按条件谓词求值分桶
+     * （组 0..G-1 按配置顺序首中生效，桶 G = 顶层默认规则兜底），各桶独立主键与跳过集、
+     * 独立 KeyIndex 配对；跨桶不配对即各报单方存在。未开启时行为与既有完全一致（单桶）。
      */
     public static CompareOutcome compareFiles(Path pathA, Path pathB, CompareConfig config,
                                               ResultSink sink, long maxInMemoryBytes, Path tmpDir,
@@ -147,6 +151,16 @@ public final class Comparator {
                                               List<DynExpand.Spec> dynSpecs, Set<String> omitSubLabels)
             throws IOException {
         Rules.RuleEngine engine = new Rules.RuleEngine(config);
+        List<CondGroup> groups = config.condGroups == null ? List.of() : config.condGroups;
+        int nBuckets = groups.size() + 1;
+        boolean routed = !groups.isEmpty();
+        Rules.RuleEngine[] engines = new Rules.RuleEngine[nBuckets];
+        engines[nBuckets - 1] = engine;
+        for (int g = 0; g < groups.size(); g++) {
+            engines[g] = new Rules.RuleEngine(bucketConfig(config, groups.get(g)));
+        }
+        java.util.function.ToIntFunction<String[]> route = routeOf(groups);
+
         String delim = config.delimiter;
         String tp = config.trailerPrefix;
         String encA = Encoding.resolveEncoding(pathA, config.encodingA, delim);
@@ -156,10 +170,19 @@ public final class Comparator {
         Summary summary = new Summary();
         Parser.TrailerData trailerA = new Parser.TrailerData();
         Parser.TrailerData trailerB = new Parser.TrailerData();
-        boolean spilled;
+        long[] statARows = routed ? new long[nBuckets] : null;
+        long[] statBRows = routed ? new long[nBuckets] : null;
+        long[] statEqual = routed ? new long[nBuckets] : null;
+        long[] statDiff = routed ? new long[nBuckets] : null;
+        long[] statOnlyA = routed ? new long[nBuckets] : null;
+        long[] statOnlyB = routed ? new long[nBuckets] : null;
+        boolean spilled = false;
 
-        // 单一合并索引：A 侧行 + B 键标志位（此前 A/B 双表在超大键量下直接内存翻倍，是 OOM 主因之一）
-        try (KeyIndex index = new AutoKeyIndex(tmpDir, maxInMemoryBytes)) {
+        // 每桶独立合并索引（A 侧行 + B 键标志位）；堆外预算均摊（64 MiB 下限），超大文件按桶各自溢出
+        KeyIndex[] indexes = new KeyIndex[nBuckets];
+        long perBudget = routed ? Math.max(64L * 1024 * 1024, maxInMemoryBytes / nBuckets) : maxInMemoryBytes;
+        try {
+            for (int b = 0; b < nBuckets; b++) indexes[b] = new AutoKeyIndex(tmpDir, perBudget);
             LinkedHashMap<String, Long> dupA = new LinkedHashMap<>();
             LinkedHashMap<String, Long> dupB = new LinkedHashMap<>();
             // 阶段 1：建 A 索引；put 前探查以捕获重复键（主键唯一性检测，需求：键应唯一定位一条记录）
@@ -169,14 +192,18 @@ public final class Comparator {
                 for (java.util.Iterator<String[]> it = rowsA.iterator(); it.hasNext(); ) {
                     String[] cols = it.next();
                     if (transA != null) cols = transA.apply(cols);
-                    String key = keyOf(engine, cols);
+                    int g = route.applyAsInt(cols);
+                    int b = g < 0 ? groups.size() : g;
+                    String key = keyOf(engines[b], cols);
                     if (key == null) { summary.malformedA++; continue; }
+                    KeyIndex index = indexes[b];
                     if (index.get(key) != null) {
                         summary.keyDupA++;
                         addDupSample(summary, key);
                         trackDup(dupA, key);
                     }
                     index.put(key, cols);
+                    if (routed) statARows[b]++;
                 }
             }
 
@@ -186,8 +213,12 @@ public final class Comparator {
                 for (java.util.Iterator<String[]> it = rowsB.iterator(); it.hasNext(); ) {
                     String[] cols = it.next();
                     if (transB != null) cols = transB.apply(cols);
-                    String key = keyOf(engine, cols);
+                    int g = route.applyAsInt(cols);
+                    int b = g < 0 ? groups.size() : g;
+                    String key = keyOf(engines[b], cols);
                     if (key == null) { summary.malformedB++; continue; }
+                    if (routed) statBRows[b]++;
+                    KeyIndex index = indexes[b];
                     boolean bDup = index.markB(key);
                     if (bDup) {
                         summary.keyDupB++;
@@ -196,42 +227,72 @@ public final class Comparator {
                     }
                     String[] aCols = index.get(key);
                     if (aCols == null) {
-                        sink.addRow(dynAttach(RowDiff.onlyB(key, Status.SECTION_DATA, cols),
-                                dyn != null ? dyn.expandSingle(cols, engine.skip, false) : null));
+                        sink.addRow(condWrap(dynAttach(RowDiff.onlyB(key, Status.SECTION_DATA, cols),
+                                        dyn != null ? dyn.expandSingle(cols, engines[b].skip, false) : null),
+                                routed, g));
                         summary.onlyB++;
+                        if (routed) statOnlyB[b]++;
                     } else {
                         index.markSeen(key);
                         int[] diffCols;
                         List<DynExpand.Val> vals = null;
                         if (dyn != null) {
-                            DynExpand.RowResult rr = dyn.compareRow(aCols, cols, engine.skip);
+                            DynExpand.RowResult rr = dyn.compareRow(aCols, cols, engines[b].skip);
                             diffCols = rr.diffCols();
                             vals = rr.vals();
                         } else {
-                            diffCols = compareCols(aCols, cols, engine);
+                            diffCols = compareCols(aCols, cols, engines[b]);
                         }
                         if (diffCols.length > 0) {
-                            sink.addRow(dynAttach(RowDiff.diff(key, Status.SECTION_DATA, aCols, cols, diffCols), vals));
+                            sink.addRow(condWrap(dynAttach(
+                                    RowDiff.diff(key, Status.SECTION_DATA, aCols, cols, diffCols), vals), routed, g));
                             summary.diff++;
+                            if (routed) statDiff[b]++;
                             for (int ci : diffCols) summary.diffColFreq.merge(ci, 1L, Long::sum);
                         } else {
                             // equal：B 隐含等于 A，不重复存 B
-                            sink.addRow(dynAttach(RowDiff.equal(key, Status.SECTION_DATA, aCols), vals));
+                            sink.addRow(condWrap(dynAttach(
+                                    RowDiff.equal(key, Status.SECTION_DATA, aCols), vals), routed, g));
                             summary.equal++;
+                            if (routed) statEqual[b]++;
                         }
                     }
                 }
             }
 
-            // 阶段 3：仅 A 存在
-            for (Map.Entry<String, String[]> e : index.unseen()) {
-                sink.addRow(dynAttach(RowDiff.onlyA(e.getKey(), Status.SECTION_DATA, e.getValue()),
-                        dyn != null ? dyn.expandSingle(e.getValue(), engine.skip, true) : null));
-                summary.onlyA++;
+            // 阶段 3：仅 A 存在（按桶归并输出，桶序 = 条件组配置顺序，默认桶在末尾）
+            for (int b = 0; b < nBuckets; b++) {
+                int g = b == groups.size() ? -1 : b; // 默认桶行标注 -1（兜底组）
+                for (Map.Entry<String, String[]> e : indexes[b].unseen()) {
+                    sink.addRow(condWrap(dynAttach(
+                                    RowDiff.onlyA(e.getKey(), Status.SECTION_DATA, e.getValue()),
+                                    dyn != null ? dyn.expandSingle(e.getValue(), engines[b].skip, true) : null),
+                            routed, g));
+                    summary.onlyA++;
+                    if (routed) statOnlyA[b]++;
+                }
             }
-            spilled = index.spilled();
+            for (KeyIndex ix : indexes) {
+                if (ix.spilled()) spilled = true;
+            }
             summary.dupTopA = toDupTop(dupA);
             summary.dupTopB = toDupTop(dupB);
+        } finally {
+            for (KeyIndex ix : indexes) {
+                if (ix != null) {
+                    try {
+                        ix.close();
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+        if (routed) {
+            for (int b = 0; b < nBuckets; b++) {
+                summary.condStats.add(new Summary.CondStat(
+                        b == groups.size() ? "默认" : groups.get(b).name(),
+                        statARows[b], statBRows[b], statEqual[b], statDiff[b], statOnlyA[b], statOnlyB[b]));
+            }
         }
         if (dyn != null && !dyn.descs().isEmpty()) summary.dynCols = dyn.descs();
 
@@ -258,6 +319,42 @@ public final class Comparator {
     private static String keyOf(Rules.RuleEngine engine, String[] cols) {
         if (engine.keyColumns.isEmpty()) return String.join(Rules.KEY_SEP, cols);
         return engine.keyOf(cols);
+    }
+
+    /** 条件组桶配置：组内覆盖令牌缺省继承顶层；REPLACE 等解析层规则随作业统一。 */
+    private static CompareConfig bucketConfig(CompareConfig base, CondGroup g) {
+        CompareConfig c = new CompareConfig();
+        c.keyColumns = g.keyColumns() != null ? g.keyColumns() : base.keyColumns;
+        c.omitColumns = g.omitColumns() != null ? g.omitColumns() : base.omitColumns;
+        c.ignoreColumns = g.ignoreColumns() != null ? g.ignoreColumns() : base.ignoreColumns;
+        c.replaceRules = base.replaceRules;
+        return c;
+    }
+
+    /**
+     * 行路由：谓词全部命中即入组（配置顺序首中），返回组序号 0..G-1；全不命中返回 -1（默认兜底桶，
+     * 桶下标 = 组数）。返回值直接作为结果行 cond 标注（-1 = 默认组）。
+     */
+    private static java.util.function.ToIntFunction<String[]> routeOf(List<CondGroup> groups) {
+        if (groups.isEmpty()) return cols -> 0;
+        return cols -> {
+            for (int g = 0; g < groups.size(); g++) {
+                boolean all = true;
+                for (CondPredicate p : groups.get(g).predicates()) {
+                    if (!p.test(cols)) {
+                        all = false;
+                        break;
+                    }
+                }
+                if (all) return g;
+            }
+            return -1;
+        };
+    }
+
+    /** 开启条件对比时给结果行标注组序号（默认组 -1）；未开启零变更（cond 保持 -1）。 */
+    private static RowDiff condWrap(RowDiff row, boolean routed, int group) {
+        return routed ? row.withCond(group) : row;
     }
 
     /** 子值列表非空才附加（保持非 CTIS 行为零变更）。 */
