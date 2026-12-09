@@ -23,3 +23,8 @@ config.ini
 # 本地验证/测试临时产物（测试用 gradle home、导出物、UI 截图等）
 /.test-tmp/
 /.ui-review/
+
+# 本地运行日志/转储（e2e 目录、发布日志、运行 zip）
+/e2e/
+/logs_*.txt
+/logs_*.zip
