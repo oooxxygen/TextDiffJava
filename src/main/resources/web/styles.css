@@ -894,3 +894,6 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .cge-cond { flex: 1 1 260px; min-width: 200px; }
 .cge-seq { width: 110px; }
 .cge-row input { padding: 5px 8px; border: 1px solid #D5D3CC; border-radius: 4px; font-size: 12.5px; }
+.cge-group { border-left: 2px solid #E4E2DA; padding-left: 10px; margin: 10px 0; }
+.cge-sub { display: flex; align-items: center; gap: 6px; margin: 4px 0 4px 0; flex-wrap: wrap; }
+.cge-sub-label { flex: none; font-size: 11px; color: var(--muted, #8a8a82); min-width: 24px; text-align: right; }

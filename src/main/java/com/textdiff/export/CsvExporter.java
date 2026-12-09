@@ -10,6 +10,7 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -44,13 +45,17 @@ public final class CsvExporter {
         return condBadge(cond) + "（" + condText(cond, cfg) + "）";
     }
 
-    /** 条件组描述：组名 + 条件谓词文本（多字段 AND 用逗号连接）；cond 越界 = 顶层兜底。 */
+    /** 条件组描述：组名 + 各子规则条件文本（多字段 AND 用逗号连接，子规则用 || 连接）；cond 越界 = 顶层兜底。 */
     private static String condText(int cond, CompareConfig cfg) {
         if (cond < 0 || cond >= cfg.condGroups.size()) return "顶层规则兜底";
         com.textdiff.engine.CondGroup g = cfg.condGroups.get(cond);
         StringBuilder sb = new StringBuilder();
         if (g.name() != null && !g.name().isEmpty()) sb.append(g.name()).append("：");
-        sb.append(String.join(",", g.predicates().stream().map(p -> p.toText()).toList()));
+        List<String> subs = new ArrayList<>();
+        for (com.textdiff.engine.CondGroup.SubRule s : g.subRules()) {
+            subs.add(String.join(",", s.predicates().stream().map(p -> p.toText()).toList()));
+        }
+        sb.append(String.join("||", subs));
         return sb.toString();
     }
 

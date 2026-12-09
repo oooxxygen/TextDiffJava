@@ -186,6 +186,33 @@ function notify(message, type) {
   toastState._timer = setTimeout(() => { toastState.open = false; }, 3500);
 }
 
+/* 条件组编辑器共用形状：组 = { name, rules: [{cond,key_seq,omit_seq,ignore_seq}] }。
+   cond_defs 无 rules（旧后端/旧配置）时回退平铺四字段构造单子规则。 */
+function condDefsToGroups(defs) {
+  return (defs || []).map(g => ({
+    name: g.name || "",
+    rules: Array.isArray(g.rules) && g.rules.length
+      ? g.rules.map(s => ({ cond: s.cond || "", key_seq: s.key_seq || "", omit_seq: s.omit_seq || "",
+                            ignore_seq: s.ignore_seq || "" }))
+      : [{ cond: g.cond || "", key_seq: g.key_seq || "", omit_seq: g.omit_seq || "",
+           ignore_seq: g.ignore_seq || "" }],
+  }));
+}
+/* 编辑器形状 → 提交体：过滤全空子规则（cond 为空）与无有效子规则的组；只发 rules 数组新形状 */
+function groupsToPayload(groups) {
+  return (groups || [])
+    .map(g => ({
+      name: (g.name || "").trim(),
+      rules: (g.rules || []).filter(s => (s.cond || "").trim()).map(s => ({
+        cond: s.cond.trim(),
+        key_seq: (s.key_seq || "").trim() || null,
+        omit_seq: (s.omit_seq || "").trim() || null,
+        ignore_seq: (s.ignore_seq || "").trim() || null })),
+    }))
+    .filter(g => g.rules.length);
+}
+function newSubRule() { return { cond: "", key_seq: "", omit_seq: "", ignore_seq: "" }; }
+
 /* AppDialog：全局确认/输入模态（Esc 取消、Enter 确认，输入模式自动聚焦全选） */
 const AppDialog = {
   setup() {
@@ -1232,8 +1259,7 @@ const ConfigPanel = {
       form.pri_seq = c.pri_seq || "";
       form.addmod = c.addmod || "";
       form.replace_rules_text = rrToText(c.replace_rules);
-      form.cond_groups = (c.cond_defs || []).map(g => ({ name: g.name || "", cond: g.cond || "",
-        key_seq: g.key_seq || "", omit_seq: g.omit_seq || "", ignore_seq: g.ignore_seq || "" }));
+      form.cond_groups = condDefsToGroups(c.cond_defs);
       columnNames.value = c.column_names || [];
     }
     loadFromMeta();
@@ -1281,13 +1307,8 @@ const ConfigPanel = {
         target: resolveTarget(),
         // 透传列名，确保重跑结果与正常发起一致地显示列名（保存时同步重编码 COLS）
         column_names: columnNames.value && columnNames.value.length ? columnNames.value : null,
-        // 条件对比组（显式携带；重跑/保存均保留；仅下发非空条件行）
-        cond_groups: (form.cond_groups || [])
-            .filter(g => (g.cond || "").trim()).map(g => ({
-              name: (g.name || "").trim(), cond: g.cond.trim(),
-              key_seq: (g.key_seq || "").trim() || null,
-              omit_seq: (g.omit_seq || "").trim() || null,
-              ignore_seq: (g.ignore_seq || "").trim() || null })),
+        // 条件对比组（显式携带；重跑/保存均保留；仅下发含有效子规则的组，rules 数组新形状）
+        cond_groups: groupsToPayload(form.cond_groups),
       };
       if (form.replace_rules_text.trim()) {
         try { body.replace_rules = JSON.parse(form.replace_rules_text); }
@@ -1342,8 +1363,7 @@ const ConfigPanel = {
         form.key_seq = seqToStr(c.key_columns);
         form.omit_seq = seqToStr(c.omit_columns);
         form.replace_rules_text = rrToText(c.replace_rules);
-        form.cond_groups = (c.cond_defs || []).map(g => ({ name: g.name || "", cond: g.cond || "",
-          key_seq: g.key_seq || "", omit_seq: g.omit_seq || "", ignore_seq: g.ignore_seq || "" }));
+        form.cond_groups = condDefsToGroups(c.cond_defs);
         columnNames.value = c.column_names || columnNames.value;
         editing.value = true;
         toast.value = "已同步最新配置（来源 " + (c._source || "配置库") + "），确认后点「修改并重新执行」";
@@ -1358,25 +1378,35 @@ const ConfigPanel = {
       err.value = ""; busy.value = true;
       try {
         if (!form.nickname) throw new Error("需填写昵称才能保存到配置");
-        if (!form.key_seq) throw new Error("需填写主键序列才能保存");
         const r = await jpost("/api/configs", buildBody());
-        toast.value = "已保存到 " + (r.target || (r.files || []).join("、"));
+        const target = r.target || (r.files || []).join("、");
+        const msg = "配置已保存到 " + target
+            + (r.replaced_line ? "（覆盖第 " + r.replaced_line + " 行）" : "（新增规则）");
+        notify(msg, "ok");
+        toast.value = msg;
         setTimeout(() => toast.value = "", 2500);
-      } catch (e) { err.value = e.message; }
+      } catch (e) { err.value = e.message; notify("保存失败: " + e.message, "error"); }
       finally { busy.value = false; }
     }
 
-    // 条件对比组编辑（增删/上下移；顺序 = 路由优先级）
-    function addCondGroup() { form.cond_groups.push({ name: "", cond: "", key_seq: "", omit_seq: "", ignore_seq: "" }); }
+    // 条件对比组编辑（组级增删/上下移 + 组内子规则增删/上下移；顺序 = 路由优先级）
+    function addCondGroup() { form.cond_groups.push({ name: "", rules: [newSubRule()] }); }
     function delCondGroup(i) { form.cond_groups.splice(i, 1); }
     function moveCondGroup(i, d) {
       const j = i + d;
       if (j < 0 || j >= form.cond_groups.length) return;
       [form.cond_groups[i], form.cond_groups[j]] = [form.cond_groups[j], form.cond_groups[i]];
     }
+    function addSub(g) { g.rules.push(newSubRule()); }
+    function delSub(g, i) { if (g.rules.length > 1) g.rules.splice(i, 1); }
+    function moveSub(g, i, d) {
+      const j = i + d;
+      if (j < 0 || j >= g.rules.length) return;
+      [g.rules[i], g.rules[j]] = [g.rules[j], g.rules[i]];
+    }
 
     return { editing, busy, err, form, columnNames, toast, confTarget, confFiles, cfgLock,
-             addCondGroup, delCondGroup, moveCondGroup,
+             addCondGroup, delCondGroup, moveCondGroup, addSub, delSub, moveSub,
              startEdit, cancel, rerun, rerunNicknames, saveConfig, syncLatest };
   },
   template: `
@@ -1437,24 +1467,37 @@ const ConfigPanel = {
         <label>按列正则替换（JSON，列 1-based）</label>
         <textarea v-model="form.replace_rules_text" rows="2" :readonly="!editing" placeholder="（无）"></textarea>
       </div>
-      <!-- 条件对比组（[] 段）：行按条件首中路由，组内 KEY/OMIT/IGN 覆盖顶层令牌；未命中走顶层默认规则 -->
+      <!-- 条件对比组（[] 段）：行按条件首中路由；组内子规则（条件 → KEY/OMIT/IGN 覆盖顶层令牌）顺序首中生效；未命中走顶层默认规则 -->
       <div class="cond-groups-editor" style="margin-top:12px;">
         <div class="cge-head"><b>条件对比组</b>
           <button v-if="editing" class="mini-btn" @click="addCondGroup">＋ 添加条件组</button>
-          <span class="hint" style="margin-left:8px;">按顺序首中生效；组内 KEY/OMIT/IGN 留空 = 继承上方顶层令牌；未命中任何条件的行走顶层默认规则</span>
+          <span class="hint" style="margin-left:8px;">组间按顺序首中生效；组内子规则按顺序首中生效；子规则 KEY/OMIT/IGN 留空 = 继承上方顶层令牌；未命中任何条件的行走顶层默认规则</span>
         </div>
-        <div class="cge-row" v-for="(g, gi) in form.cond_groups" :key="gi">
-          <span class="cge-badge">{{ 'COND' + (gi + 1) }}</span>
-          <input class="cge-name" v-model="g.name" :readonly="!editing" placeholder="组名（可空）" />
-          <input class="cge-cond mono" v-model="g.cond" :readonly="!editing" placeholder="条件，如 5<3 或 5=1/2/3,7=A*" />
-          <input class="cge-seq mono" v-model="g.key_seq" :readonly="!editing" placeholder="KEY 如 3/5/7" />
-          <input class="cge-seq mono" v-model="g.omit_seq" :readonly="!editing" placeholder="OMIT" />
-          <input class="cge-seq mono" v-model="g.ignore_seq" :readonly="!editing" placeholder="IGN" />
-          <template v-if="editing">
-            <button class="mini-btn" @click="moveCondGroup(gi, -1)" :disabled="gi === 0">↑</button>
-            <button class="mini-btn" @click="moveCondGroup(gi, 1)" :disabled="gi === form.cond_groups.length - 1">↓</button>
-            <button class="mini-btn danger" @click="delCondGroup(gi)">删除</button>
-          </template>
+        <div class="cge-group" v-for="(g, gi) in form.cond_groups" :key="gi">
+          <div class="cge-row">
+            <span class="cge-badge">{{ 'COND' + (gi + 1) }}</span>
+            <input class="cge-name" v-model="g.name" :readonly="!editing" placeholder="组名（可空）" />
+            <template v-if="editing">
+              <button class="mini-btn" @click="moveCondGroup(gi, -1)" :disabled="gi === 0">↑</button>
+              <button class="mini-btn" @click="moveCondGroup(gi, 1)" :disabled="gi === form.cond_groups.length - 1">↓</button>
+              <button class="mini-btn danger" @click="delCondGroup(gi)">删除</button>
+            </template>
+          </div>
+          <div class="cge-sub" v-for="(s, si) in g.rules" :key="si">
+            <span class="cge-sub-label">条件</span>
+            <input class="cge-cond mono" v-model="s.cond" :readonly="!editing" placeholder="条件，如 5<3 或 5=1/2/3,7=A*" />
+            <input class="cge-seq mono" v-model="s.key_seq" :readonly="!editing" placeholder="KEY 如 3/5/7" />
+            <input class="cge-seq mono" v-model="s.omit_seq" :readonly="!editing" placeholder="OMIT" />
+            <input class="cge-seq mono" v-model="s.ignore_seq" :readonly="!editing" placeholder="IGN" />
+            <template v-if="editing">
+              <button class="mini-btn" @click="moveSub(g, si, -1)" :disabled="si === 0">↑</button>
+              <button class="mini-btn" @click="moveSub(g, si, 1)" :disabled="si === g.rules.length - 1">↓</button>
+              <button class="mini-btn danger" @click="delSub(g, si)" :disabled="g.rules.length <= 1">删除</button>
+            </template>
+          </div>
+          <div v-if="editing" style="margin-top:4px;">
+            <button class="mini-btn" @click="addSub(g)">＋ 添加子规则</button>
+          </div>
         </div>
         <p class="hint" v-if="!form.cond_groups.length" style="margin:4px 0 0;">
           未配置条件组 = 全部行走上方顶层规则（与现有行为一致）。</p>
@@ -1674,6 +1717,16 @@ const ResultView = {
     // 返回键文案：按进入来源区分（批次 / 任务管理 / 作业列表）
     const backText = computed(() => props.backBatch ? "返回批次列表" : (props.backTasks ? "返回任务管理" : "返回作业列表"));
 
+    // 失败作业重试：failed/stopped → pending 重新入队（解压型作业会重建解压组）
+    async function retryJob() {
+      try {
+        await jpost(`/api/jobs/${props.jobId}/retry`, {});
+        if (meta.value) meta.value.status = "pending"; // load() 发现 pending 会按既有轮询续期刷新
+        notify("已重新提交执行");
+        load();
+      } catch (e) { notify(e.message, "error"); }
+    }
+
     async function editLabel() {
       const cur = (meta.value && meta.value.label) || "";
       const v = await askInput({ title: "设置标签", message: "留空即清除标签", value: cur, placeholder: "标签内容" });
@@ -1686,7 +1739,7 @@ const ResultView = {
     return { meta, summary, zoneCounts, error, skipSet, columnNames, dynCols, trailerChips, monitorMap,
              condTips, diffConcentration, concList, concShown, loadMoreConc,
              dupTopA, dupTopB, incrText,
-             ai, aiHtml, runAnalyze, exportUrl, onRerun, fmtTime, fmtDur, editLabel, backText,
+             ai, aiHtml, runAnalyze, exportUrl, onRerun, fmtTime, fmtDur, editLabel, backText, retryJob,
              kb, kbHtml, runKnowledgeAnalyze,
              sourceA, sourceB, goBack: () => emit("back"),
              notes, zoneNoteCounts, notesNonce, globalQ, globalApplied, globalNonce,
@@ -1740,7 +1793,10 @@ const ResultView = {
           <div class="progress"><span :style="{ width: ((meta.progress||0)*100).toFixed(1) + '%' }"></span></div>
         </div>
       </div>
-      <div class="error-box" v-else-if="meta.status === 'error'">对比失败：{{ meta.error }}</div>
+      <div class="error-box" v-else-if="meta.status === 'error'">
+        对比失败：{{ meta.error }}
+        <button class="mini-btn" style="margin-left:10px;" @click="retryJob">↻ 重新执行</button>
+      </div>
 
       <!-- Brief Summary -->
       <div class="card" v-if="summary">
@@ -2018,9 +2074,8 @@ const SubmitForm = {
       form.omit_seq = seqToStr(c.omit_columns);
       form.pri_seq = c.pri_seq || "";
       form.addmod = c.addmod || "";
-      // 条件对比组：随配置载入，提交/保存内联透传（否则内联重建的配置行丢失 [] 段，条件路由失效）
-      form.cond_groups = (c.cond_defs || []).map(g => ({ name: g.name || "", cond: g.cond || "",
-        key_seq: g.key_seq || "", omit_seq: g.omit_seq || "", ignore_seq: g.ignore_seq || "" }));
+      // 条件对比组：随配置载入（rules 子规则形状），提交/保存内联透传（否则内联重建的配置行丢失 [] 段）
+      form.cond_groups = condDefsToGroups(c.cond_defs);
       if (c.delimiter) form.delimiter = c.delimiter;
       form.column_names = c.column_names || [];   // 携带列名映射
       form.config_text = "";
@@ -2048,9 +2103,8 @@ const SubmitForm = {
           trailer_prefix: form.trailer_prefix,
           key_seq: form.key_seq, omit_seq: form.omit_seq || null, pri_seq: form.pri_seq || null,
           addmod: form.addmod || null,
-          // 条件对比组：提交页保存到配置同样透传（与配置管理弹窗一致）
-          cond_groups: (form.cond_groups || []).some(g => g && (g.cond || "").trim())
-                       ? form.cond_groups : null,
+          // 条件对比组：提交页保存到配置同样透传（与配置管理弹窗一致；rules 数组新形状）
+          cond_groups: groupsToPayload(form.cond_groups).length ? groupsToPayload(form.cond_groups) : null,
           column_names: form.column_names && form.column_names.length ? form.column_names : null,
         };
         if (form.replace_rules_text.trim()) body.replace_rules = JSON.parse(form.replace_rules_text);
@@ -2075,8 +2129,7 @@ const SubmitForm = {
         const r = await jpost("/api/parse-config", { config_text: form.config_text });
         form.nickname = r.nickname; form.file_glob = r.file_glob;
         form.key_seq = r.key_seq; form.omit_seq = r.omit_seq;
-        form.cond_groups = (r.cond_defs || []).map(g => ({ name: g.name || "", cond: g.cond || "",
-          key_seq: g.key_seq || "", omit_seq: g.omit_seq || "", ignore_seq: g.ignore_seq || "" }));
+        form.cond_groups = condDefsToGroups(r.cond_defs);
         toast.value = "已解析配置串"; setTimeout(() => toast.value = "", 1500);
       } catch (e) { err.value = e.message; }
     }
@@ -2102,9 +2155,8 @@ const SubmitForm = {
         key_seq: form.key_seq || null, omit_seq: form.omit_seq || null,
         pri_seq: form.pri_seq || null,
         addmod: form.addmod || null,
-        // 条件对比组（内联规则显式透传，仅非空条件行）
-        cond_groups: (form.cond_groups || []).filter(g => g && (g.cond || "").trim()).length
-                     ? form.cond_groups : null,
+        // 条件对比组（内联规则显式透传，仅含有效子规则的组；rules 数组新形状）
+        cond_groups: groupsToPayload(form.cond_groups).length ? groupsToPayload(form.cond_groups) : null,
         column_names: (form.column_names && form.column_names.length) ? form.column_names : null,
         label: form.label || null,
         kind: props.ctis ? "ctis" : null,
@@ -2146,7 +2198,8 @@ const SubmitForm = {
             p.pri_seq = form.pri_seq || null;
             p.addmod = form.addmod || null;
             // 条件对比组：按昵称内联提交时透传（use_all/配置文件路径读配置文件原文，天然携带）
-            if ((form.cond_groups || []).some(g => g && (g.cond || "").trim())) p.cond_groups = form.cond_groups;
+            const cg = groupsToPayload(form.cond_groups);
+            if (cg.length) p.cond_groups = cg;
             if (!form.key_seq) throw new Error("请填写主键序列（或选择「全部配置」/一个配置文件）");
           }
           // 需求①秒提：不再提交前同步预扫描（此前 /api/batch-preview 全量扫目录是提交卡顿主因）——
@@ -2657,6 +2710,15 @@ const BatchView = {
         c.starred = !c.starred;   // 本地即时反映，避免等待下次轮询
       } catch (e) { notify("标记失败: " + e.message, "error"); }
     }
+    // 失败子作业重试：failed/stopped → pending 重新入队；现有轮询会把状态刷成 running
+    async function retryChild(c) {
+      try {
+        await jpost("/api/jobs/" + c.job_id + "/retry", {});
+        c.status = "pending";
+        notify("已重新提交执行");
+        load();
+      } catch (e) { notify(e.message, "error"); }
+    }
     // 导出明细 Excel（Sheet1 对比总览：数量+配置；Sheet2 差异栏位）：随当前归属组筛选导出
     const exportHref = computed(() => "/api/batches/" + (ov.value ? ov.value.batch.batch_id : "")
       + "/export-detail" + (groupFilter.value ? "?group=" + encodeURIComponent(groupFilter.value) : ""));
@@ -2714,7 +2776,7 @@ const BatchView = {
       }
     }
     return { ov, q, children, pgChildren, baseName, nickOf, groupOf, fmtTime, srcA, srcB, sourceA, sourceB, gradeOf,
-             starFilter, starCounts, toggleStar, groupFilter, groupOptions, exportHref, exportAllHref,
+             starFilter, starCounts, toggleStar, retryChild, groupFilter, groupOptions, exportHref, exportAllHref,
              editLabel, incrModal, incrPending, onIncrConfirm, onIncrCancel,
              open: (id) => emit("open", id), goBack: () => emit("back") };
   },
@@ -2803,7 +2865,7 @@ const BatchView = {
           <span class="nick-badge" v-if="nickOf(c)" :title="'配置昵称 ' + nickOf(c)">{{ nickOf(c) }}</span>
           <span class="jid">{{ baseName(c.file_a) }}</span>
           <span class="group-badge" v-if="(c.config||{}).group">{{ c.config.group }}</span>
-          <span class="badge-status" :class="c.status">{{ c.status }}</span><span v-if="c.incr_state" class="badge-incr" :class="{ 'incr-empty': c.incr_state === '增量-空文本' }" title="增量过滤（ADDMOD）已生效">⤴ {{ c.incr_state }}</span><span v-if="c.key_warning" class="badge-keywarn" title="主键配置在新旧文本中存在重复键，无法唯一定位记录，该对比配置需要重检">⚠ 主键重复·配置需重检</span>
+          <span class="badge-status" :class="c.status">{{ c.status }}</span><button v-if="c.status === 'error'" class="mini-btn" style="margin-left:6px;" @click.stop="retryChild(c)" title="重试该失败子作业（重新入队执行）">↻ 重试</button><span v-if="c.incr_state" class="badge-incr" :class="{ 'incr-empty': c.incr_state === '增量-空文本' }" title="增量过滤（ADDMOD）已生效">⤴ {{ c.incr_state }}</span><span v-if="c.key_warning" class="badge-keywarn" title="主键配置在新旧文本中存在重复键，无法唯一定位记录，该对比配置需要重检">⚠ 主键重复·配置需重检</span>
           <span v-if="c.summary" class="badge-grade" :class="gradeOf(c.summary).cls" :title="'状态情况：数量差 ' + gradeOf(c.summary).diff + '（偏离 ' + gradeOf(c.summary).pct + '%）'">{{ gradeOf(c.summary).label }}</span>
           <span class="count" v-if="c.summary">匹配 {{ c.summary.equal }} · 差异 <b style="color:var(--diff-bar)">{{ c.summary.diff }}</b> · <span :style="c.summary.only_a + c.summary.only_b > 0 ? 'color:var(--diff-text);font-weight:700;' : ''">缺失 {{ c.summary.only_a + c.summary.only_b }}（{{ srcA(c.config) }}有{{ srcB(c.config) }}无 {{ c.summary.only_a }} / {{ srcB(c.config) }}有{{ srcA(c.config) }}无 {{ c.summary.only_b }}）</span></span>
           <span class="lock-ico" v-if="c.locked" title="已锁定">🔒</span>
@@ -5497,8 +5559,7 @@ const ConfigManagePage = {
         encoding_a: e.encoding_a || "auto", encoding_b: e.encoding_b || "auto",
         source_a: e.source_a || "A", source_b: e.source_b || "B",
         pri_seq: e.pri_seq || "", addmod: e.addmod || "", target: targetFile,
-        cond_groups: (e.cond_defs || []).map(g => ({ name: g.name || "", cond: g.cond || "",
-          key_seq: g.key_seq || "", omit_seq: g.omit_seq || "", ignore_seq: g.ignore_seq || "" })) });
+        cond_groups: condDefsToGroups(e.cond_defs) });
       cfgModal.open = true;
     }
     function editConfig(c) {
@@ -5517,18 +5578,24 @@ const ConfigManagePage = {
         encoding_a: c.encoding_a || "auto", encoding_b: c.encoding_b || "auto",
         source_a: c.source_a || "A", source_b: c.source_b || "B",
         pri_seq: c.pri_seq || "", addmod: c.addmod || "", target: tgt,
-        cond_groups: (c.cond_defs || []).map(g => ({ name: g.name || "", cond: g.cond || "",
-          key_seq: g.key_seq || "", omit_seq: g.omit_seq || "", ignore_seq: g.ignore_seq || "" })) });
+        cond_groups: condDefsToGroups(c.cond_defs) });
       cfgModal.open = true;
     }
-    // 条件对比组编辑：增删/上下移（顺序 = 路由优先级）
-    function addCondGroup() { cfgModal.form.cond_groups.push({ name: "", cond: "", key_seq: "", omit_seq: "", ignore_seq: "" }); }
+    // 条件对比组编辑：组级增删/上下移 + 组内子规则增删/上下移（顺序 = 路由优先级）
+    function addCondGroup() { cfgModal.form.cond_groups.push({ name: "", rules: [newSubRule()] }); }
     function delCondGroup(i) { cfgModal.form.cond_groups.splice(i, 1); }
     function moveCondGroup(i, d) {
       const j = i + d;
       if (j < 0 || j >= cfgModal.form.cond_groups.length) return;
       const arr = cfgModal.form.cond_groups;
       [arr[i], arr[j]] = [arr[j], arr[i]];
+    }
+    function addSub(g) { g.rules.push(newSubRule()); }
+    function delSub(g, i) { if (g.rules.length > 1) g.rules.splice(i, 1); }
+    function moveSub(g, i, d) {
+      const j = i + d;
+      if (j < 0 || j >= g.rules.length) return;
+      [g.rules[i], g.rules[j]] = [g.rules[j], g.rules[i]];
     }
     function cfgBody() {
       return {
@@ -5538,13 +5605,8 @@ const ConfigManagePage = {
         encoding_a: cfgModal.form.encoding_a, encoding_b: cfgModal.form.encoding_b,
         source_a: cfgModal.form.source_a || null, source_b: cfgModal.form.source_b || null,
         pri_seq: cfgModal.form.pri_seq || null, addmod: cfgModal.form.addmod || null,
-        // 条件对比组（显式传，空数组 = 清空）：仅下发非空条件行
-        cond_groups: (cfgModal.form.cond_groups || [])
-            .filter(g => (g.cond || "").trim()).map(g => ({
-              name: (g.name || "").trim(), cond: g.cond.trim(),
-              key_seq: (g.key_seq || "").trim() || null,
-              omit_seq: (g.omit_seq || "").trim() || null,
-              ignore_seq: (g.ignore_seq || "").trim() || null })),
+        // 条件对比组（显式传，空数组 = 清空）：仅下发含有效子规则的组，rules 数组新形状
+        cond_groups: groupsToPayload(cfgModal.form.cond_groups),
         target: cfgModal.form.target || "current.conf",
         // 需求⑦：编辑模式携带来源文件+行号 → 后端按行精准覆盖原行（另存为/新增不带）
         source_file: cfgModal.mode === "edit" && cfgModal.origin ? cfgModal.origin.file : null,
@@ -5689,7 +5751,7 @@ const ConfigManagePage = {
              entryQuery, entryPick, entryOptions, pickEntry,
              saveAsModal, openSaveAs, saveAs,
              cfgModal, newConfig, editConfig, saveConfig, deleteConfig, configNicks, missCount,
-             addCondGroup, delCondGroup, moveCondGroup,
+             addCondGroup, delCondGroup, moveCondGroup, addSub, delSub, moveSub,
              groups, grpErr, grpBusy, loadGroups, grpModal, newGroup, editGroup, saveGroup,
              deleteGroup, importGroups, fmtTime,
              tlConfigs, tlErr, tlBusy, loadTlConfigs,
@@ -5875,22 +5937,33 @@ const ConfigManagePage = {
             <div class="field" v-else><label>保存目标（写入规则所在文件，其他文件不受影响）</label>
               <input :value="cfgModal.form.target" disabled /></div>
           </div>
-          <!-- 条件对比组（[] 段）：行按条件首中路由，组内 KEY/OMIT/IGN 覆盖顶层令牌；未命中走顶层默认规则 -->
+          <!-- 条件对比组（[] 段）：行按条件首中路由；组内子规则（条件 → KEY/OMIT/IGN 覆盖顶层令牌）顺序首中生效；未命中走顶层默认规则 -->
           <div class="cond-groups-editor">
             <div class="cge-head"><b>条件对比组</b>
               <button class="mini-btn" @click="addCondGroup">＋ 添加条件组</button>
-              <span class="hint" style="margin-left:8px;">按顺序首中生效；组内 KEY/OMIT/IGN 留空 = 继承上方顶层令牌；未命中任何条件的行走顶层默认规则</span>
+              <span class="hint" style="margin-left:8px;">组间按顺序首中生效；组内子规则按顺序首中生效；子规则 KEY/OMIT/IGN 留空 = 继承上方顶层令牌；未命中任何条件的行走顶层默认规则</span>
             </div>
-            <div class="cge-row" v-for="(g, gi) in cfgModal.form.cond_groups" :key="gi">
-              <span class="cge-badge">{{ 'COND' + (gi + 1) }}</span>
-              <input class="cge-name" v-model="g.name" placeholder="组名（可空）" />
-              <input class="cge-cond mono" v-model="g.cond" placeholder="条件，如 5<3 或 5=1/2/3,7=A*（多字段逗号分隔）" />
-              <input class="cge-seq mono" v-model="g.key_seq" placeholder="KEY 如 3/5/7" />
-              <input class="cge-seq mono" v-model="g.omit_seq" placeholder="OMIT" />
-              <input class="cge-seq mono" v-model="g.ignore_seq" placeholder="IGN" />
-              <button class="mini-btn" @click="moveCondGroup(gi, -1)" :disabled="gi === 0">↑</button>
-              <button class="mini-btn" @click="moveCondGroup(gi, 1)" :disabled="gi === cfgModal.form.cond_groups.length - 1">↓</button>
-              <button class="mini-btn danger" @click="delCondGroup(gi)">删除</button>
+            <div class="cge-group" v-for="(g, gi) in cfgModal.form.cond_groups" :key="gi">
+              <div class="cge-row">
+                <span class="cge-badge">{{ 'COND' + (gi + 1) }}</span>
+                <input class="cge-name" v-model="g.name" placeholder="组名（可空）" />
+                <button class="mini-btn" @click="moveCondGroup(gi, -1)" :disabled="gi === 0">↑</button>
+                <button class="mini-btn" @click="moveCondGroup(gi, 1)" :disabled="gi === cfgModal.form.cond_groups.length - 1">↓</button>
+                <button class="mini-btn danger" @click="delCondGroup(gi)">删除</button>
+              </div>
+              <div class="cge-sub" v-for="(s, si) in g.rules" :key="si">
+                <span class="cge-sub-label">条件</span>
+                <input class="cge-cond mono" v-model="s.cond" placeholder="条件，如 5<3 或 5=1/2/3,7=A*（多字段逗号分隔）" />
+                <input class="cge-seq mono" v-model="s.key_seq" placeholder="KEY 如 3/5/7" />
+                <input class="cge-seq mono" v-model="s.omit_seq" placeholder="OMIT" />
+                <input class="cge-seq mono" v-model="s.ignore_seq" placeholder="IGN" />
+                <button class="mini-btn" @click="moveSub(g, si, -1)" :disabled="si === 0">↑</button>
+                <button class="mini-btn" @click="moveSub(g, si, 1)" :disabled="si === g.rules.length - 1">↓</button>
+                <button class="mini-btn danger" @click="delSub(g, si)" :disabled="g.rules.length <= 1">删除</button>
+              </div>
+              <div style="margin-top:4px;">
+                <button class="mini-btn" @click="addSub(g)">＋ 添加子规则</button>
+              </div>
             </div>
             <p class="hint" v-if="!cfgModal.form.cond_groups.length" style="margin:4px 0 0;">
               未配置条件组 = 全部行走上方顶层规则（与现有行为一致）。</p>

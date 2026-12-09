@@ -19,3 +19,7 @@ config.ini
 /store/
 /uploads/
 /configs/
+
+# 本地验证/测试临时产物（测试用 gradle home、导出物、UI 截图等）
+/.test-tmp/
+/.ui-review/

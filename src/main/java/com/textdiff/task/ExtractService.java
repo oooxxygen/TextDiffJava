@@ -128,7 +128,7 @@ public final class ExtractService implements AutoCloseable {
         Path target = targetFor(job, path);
         if (!Files.isRegularFile(target)) {
             try {
-                extractOne(Path.of(path), target);
+                extractOne(Path.of(path), target, job.id);
             } catch (IOException e) {
                 String src = base(path);
                 String reason = e.getMessage() == null ? e.toString() : e.getMessage();
@@ -236,8 +236,8 @@ public final class ExtractService implements AutoCloseable {
 
     private void doExtract(Group g) {
         try {
-            extractSide(g.sourcesA(), g.targetA());
-            extractSide(g.sourcesB(), g.targetB());
+            extractSide(g.sourcesA(), g.targetA(), g.job().id);
+            extractSide(g.sourcesB(), g.targetB(), g.job().id);
             extracted.put(g.job().id, Boolean.TRUE);
             jobs.submit(g.job()); // 已解压：submit 经 extracted 表放行进入对比池
         } catch (Exception e) {
@@ -248,17 +248,19 @@ public final class ExtractService implements AutoCloseable {
     }
 
     /** 逐版本解压覆盖：gunzip 到临时产物，原子改名到逻辑名。 */
-    private void extractSide(List<Path> sources, Path target) throws IOException {
+    private void extractSide(List<Path> sources, Path target, String jobId) throws IOException {
         if (sources == null || sources.isEmpty()) return;
         Files.createDirectories(target.getParent());
         for (Path src : sources) {
-            extractOne(src, target);
+            extractOne(src, target, jobId);
         }
     }
 
-    private void extractOne(Path src, Path target) throws IOException {
+    private void extractOne(Path src, Path target, String jobId) throws IOException {
         Files.createDirectories(target.getParent());
-        Path tmpOut = target.resolveSibling(target.getFileName() + ".extracting");
+        // 临时产物名带作业唯一后缀兜底并发写（同目标即使被共享也不会互相截断半成品）
+        String uni = jobId == null || jobId.isBlank() ? "" : "." + jobId;
+        Path tmpOut = target.resolveSibling(target.getFileName() + uni + ".extracting");
         try (var in = new GZIPInputStream(Files.newInputStream(src));
              var fos = Files.newOutputStream(tmpOut, StandardOpenOption.CREATE,
                      StandardOpenOption.TRUNCATE_EXISTING)) {
@@ -313,12 +315,15 @@ public final class ExtractService implements AutoCloseable {
         return p.isAbsolute() ? p : paths.baseDir().resolve(p);
     }
 
+    /** 解压目标按作业隔离：extractRoot/批次/侧/作业/逻辑名。此前 batchId/side/logicalName 跨作业共享，
+     *  同批次两个配置 glob 命中同一逻辑名时并发写同一目标与同一 .extracting 临时文件互相截断，
+     *  偶发 gzip 损坏解压失败；按作业分层后互不影响（老路径语义：targetFor 单点改动全覆盖）。 */
     private Path targetFor(JobRecord job, String path) {
         String side = path != null && path.equals(job.fileB) ? "B" : "A";
         String name = base(path);
         String logical = isGzipName(name) ? logicalName(name) : name;
         return extractRoot().resolve(job.batchId == null ? "standalone" : job.batchId)
-                .resolve(side).resolve(logical);
+                .resolve(side).resolve(job.id).resolve(logical);
     }
 
     private static void deleteQuietly(Path p) {

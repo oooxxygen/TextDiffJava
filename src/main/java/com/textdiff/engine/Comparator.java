@@ -154,12 +154,16 @@ public final class Comparator {
         List<CondGroup> groups = config.condGroups == null ? List.of() : config.condGroups;
         int nBuckets = groups.size() + 1;
         boolean routed = !groups.isEmpty();
-        Rules.RuleEngine[] engines = new Rules.RuleEngine[nBuckets];
-        engines[nBuckets - 1] = engine;
+        // 每个桶（组）内的每条子规则独立引擎（覆盖令牌可按子规则不同）；兜底桶 = 顶层引擎
+        Rules.RuleEngine[][] engines = new Rules.RuleEngine[groups.size()][];
         for (int g = 0; g < groups.size(); g++) {
-            engines[g] = new Rules.RuleEngine(bucketConfig(config, groups.get(g)));
+            List<CondGroup.SubRule> subs = groups.get(g).subRules();
+            engines[g] = new Rules.RuleEngine[subs.size()];
+            for (int s = 0; s < subs.size(); s++) {
+                engines[g][s] = new Rules.RuleEngine(bucketConfig(config, subs.get(s)));
+            }
         }
-        java.util.function.ToIntFunction<String[]> route = routeOf(groups);
+        java.util.function.Function<String[], Route> route = routed ? routeOf(groups) : null;
 
         String delim = config.delimiter;
         String tp = config.trailerPrefix;
@@ -192,9 +196,11 @@ public final class Comparator {
                 for (java.util.Iterator<String[]> it = rowsA.iterator(); it.hasNext(); ) {
                     String[] cols = it.next();
                     if (transA != null) cols = transA.apply(cols);
-                    int g = route.applyAsInt(cols);
-                    int b = g < 0 ? groups.size() : g;
-                    String key = keyOf(engines[b], cols);
+                    Route r = route == null ? null : route.apply(cols);
+                    int g = r == null ? -1 : r.group();
+                    int b = r == null ? groups.size() : r.group();
+                    Rules.RuleEngine rowEngine = r == null ? engine : engines[r.group()][r.sub()];
+                    String key = keyOf(rowEngine, cols);
                     if (key == null) { summary.malformedA++; continue; }
                     KeyIndex index = indexes[b];
                     if (index.get(key) != null) {
@@ -213,9 +219,11 @@ public final class Comparator {
                 for (java.util.Iterator<String[]> it = rowsB.iterator(); it.hasNext(); ) {
                     String[] cols = it.next();
                     if (transB != null) cols = transB.apply(cols);
-                    int g = route.applyAsInt(cols);
-                    int b = g < 0 ? groups.size() : g;
-                    String key = keyOf(engines[b], cols);
+                    Route r = route == null ? null : route.apply(cols);
+                    int g = r == null ? -1 : r.group();
+                    int b = r == null ? groups.size() : r.group();
+                    Rules.RuleEngine rowEngine = r == null ? engine : engines[r.group()][r.sub()];
+                    String key = keyOf(rowEngine, cols);
                     if (key == null) { summary.malformedB++; continue; }
                     if (routed) statBRows[b]++;
                     KeyIndex index = indexes[b];
@@ -228,7 +236,7 @@ public final class Comparator {
                     String[] aCols = index.get(key);
                     if (aCols == null) {
                         sink.addRow(condWrap(dynAttach(RowDiff.onlyB(key, Status.SECTION_DATA, cols),
-                                        dyn != null ? dyn.expandSingle(cols, engines[b].skip, false) : null),
+                                        dyn != null ? dyn.expandSingle(cols, rowEngine.skip, false) : null),
                                 routed, g));
                         summary.onlyB++;
                         if (routed) statOnlyB[b]++;
@@ -237,11 +245,11 @@ public final class Comparator {
                         int[] diffCols;
                         List<DynExpand.Val> vals = null;
                         if (dyn != null) {
-                            DynExpand.RowResult rr = dyn.compareRow(aCols, cols, engines[b].skip);
+                            DynExpand.RowResult rr = dyn.compareRow(aCols, cols, rowEngine.skip);
                             diffCols = rr.diffCols();
                             vals = rr.vals();
                         } else {
-                            diffCols = compareCols(aCols, cols, engines[b]);
+                            diffCols = compareCols(aCols, cols, rowEngine);
                         }
                         if (diffCols.length > 0) {
                             sink.addRow(condWrap(dynAttach(
@@ -264,9 +272,12 @@ public final class Comparator {
             for (int b = 0; b < nBuckets; b++) {
                 int g = b == groups.size() ? -1 : b; // 默认桶行标注 -1（兜底组）
                 for (Map.Entry<String, String[]> e : indexes[b].unseen()) {
+                    // 重路由取行子规则引擎（skip 集按子规则覆盖可能不同；与索引期路由同源确定）
+                    Route rr2 = route == null ? null : route.apply(e.getValue());
+                    Rules.RuleEngine rowEngine = rr2 == null ? engine : engines[rr2.group()][rr2.sub()];
                     sink.addRow(condWrap(dynAttach(
                                     RowDiff.onlyA(e.getKey(), Status.SECTION_DATA, e.getValue()),
-                                    dyn != null ? dyn.expandSingle(e.getValue(), engines[b].skip, true) : null),
+                                    dyn != null ? dyn.expandSingle(e.getValue(), rowEngine.skip, true) : null),
                             routed, g));
                     summary.onlyA++;
                     if (routed) statOnlyA[b]++;
@@ -321,34 +332,39 @@ public final class Comparator {
         return engine.keyOf(cols);
     }
 
-    /** 条件组桶配置：组内覆盖令牌缺省继承顶层；REPLACE 等解析层规则随作业统一。 */
-    private static CompareConfig bucketConfig(CompareConfig base, CondGroup g) {
+    /** 行路由命中：组序号（0..G-1，桶下标）+ 组内子规则序号（行引擎选择）。 */
+    private record Route(int group, int sub) {}
+
+    /** 条件组桶配置：子规则覆盖令牌缺省继承顶层；REPLACE 等解析层规则随作业统一。 */
+    private static CompareConfig bucketConfig(CompareConfig base, CondGroup.SubRule s) {
         CompareConfig c = new CompareConfig();
-        c.keyColumns = g.keyColumns() != null ? g.keyColumns() : base.keyColumns;
-        c.omitColumns = g.omitColumns() != null ? g.omitColumns() : base.omitColumns;
-        c.ignoreColumns = g.ignoreColumns() != null ? g.ignoreColumns() : base.ignoreColumns;
+        c.keyColumns = s.keyColumns() != null ? s.keyColumns() : base.keyColumns;
+        c.omitColumns = s.omitColumns() != null ? s.omitColumns() : base.omitColumns;
+        c.ignoreColumns = s.ignoreColumns() != null ? s.ignoreColumns() : base.ignoreColumns;
         c.replaceRules = base.replaceRules;
         return c;
     }
 
     /**
-     * 行路由：谓词全部命中即入组（配置顺序首中），返回组序号 0..G-1；全不命中返回 -1（默认兜底桶，
-     * 桶下标 = 组数）。返回值直接作为结果行 cond 标注（-1 = 默认组）。
+     * 行路由：外层组顺序、内层组内子规则顺序，首个全部谓词命中的子规则生效；全不命中返回 null
+     * （默认兜底桶，桶下标 = 组数）。group 直接作为结果行 cond 标注（null 行 = 默认组）。
      */
-    private static java.util.function.ToIntFunction<String[]> routeOf(List<CondGroup> groups) {
-        if (groups.isEmpty()) return cols -> 0;
+    private static java.util.function.Function<String[], Route> routeOf(List<CondGroup> groups) {
         return cols -> {
             for (int g = 0; g < groups.size(); g++) {
-                boolean all = true;
-                for (CondPredicate p : groups.get(g).predicates()) {
-                    if (!p.test(cols)) {
-                        all = false;
-                        break;
+                List<CondGroup.SubRule> subs = groups.get(g).subRules();
+                for (int s = 0; s < subs.size(); s++) {
+                    boolean all = true;
+                    for (CondPredicate p : subs.get(s).predicates()) {
+                        if (!p.test(cols)) {
+                            all = false;
+                            break;
+                        }
                     }
+                    if (all) return new Route(g, s);
                 }
-                if (all) return g;
             }
-            return -1;
+            return null;
         };
     }
 

@@ -99,15 +99,19 @@ public final class DiffDetailExcel {
                     com.textdiff.engine.CondGroup grp = cfg.condGroups.get(gi);
                     Summary.CondStat st = s.condStats.get(gi);
                     StringBuilder d = new StringBuilder();
-                    for (var p : grp.predicates()) {
-                        if (d.length() > 0) d.append("，");
-                        d.append(p.toText());
+                    for (int si = 0; si < grp.subRules().size(); si++) {
+                        com.textdiff.engine.CondGroup.SubRule sub = grp.subRules().get(si);
+                        if (si > 0) d.append("；子规则 ");
+                        for (int pi = 0; pi < sub.predicates().size(); pi++) {
+                            if (pi > 0) d.append("，");
+                            d.append(sub.predicates().get(pi).toText());
+                        }
+                        d.append("；KEY=").append(seqStr(sub.keyColumns() != null ? sub.keyColumns() : cfg.keyColumns));
+                        List<Integer> omit = sub.omitColumns() != null ? sub.omitColumns() : cfg.omitColumns;
+                        List<Integer> ign = sub.ignoreColumns() != null ? sub.ignoreColumns() : cfg.ignoreColumns;
+                        if (omit != null && !omit.isEmpty()) d.append("；OMITSEQ=").append(seqStr(omit));
+                        if (ign != null && !ign.isEmpty()) d.append("；IGNORESEQ=").append(seqStr(ign));
                     }
-                    d.append("；KEY=").append(seqStr(grp.keyColumns() != null ? grp.keyColumns() : cfg.keyColumns));
-                    List<Integer> omit = grp.omitColumns() != null ? grp.omitColumns() : cfg.omitColumns;
-                    List<Integer> ign = grp.ignoreColumns() != null ? grp.ignoreColumns() : cfg.ignoreColumns;
-                    if (omit != null && !omit.isEmpty()) d.append("；OMITSEQ=").append(seqStr(omit));
-                    if (ign != null && !ign.isEmpty()) d.append("；IGNORESEQ=").append(seqStr(ign));
                     d.append(" ｜ A侧行 ").append(st.aRows()).append(" · B侧行 ").append(st.bRows())
                             .append(" · 匹配 ").append(st.equal()).append(" · 差异 ").append(st.diff())
                             .append(" · 仅A ").append(st.onlyA()).append(" · 仅B ").append(st.onlyB());

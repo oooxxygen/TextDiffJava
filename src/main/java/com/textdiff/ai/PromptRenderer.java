@@ -398,16 +398,20 @@ public final class PromptRenderer {
             sb.append("- **COND").append(g + 1).append("**");
             if (grp.name() != null && !grp.name().isEmpty()) sb.append("（").append(grp.name()).append("）");
             sb.append("：条件 ");
-            for (int i = 0; i < grp.predicates().size(); i++) {
-                if (i > 0) sb.append(" 且 ");
-                sb.append('`').append(grp.predicates().get(i).toText()).append('`');
+            for (int s = 0; s < grp.subRules().size(); s++) {
+                com.textdiff.engine.CondGroup.SubRule sub = grp.subRules().get(s);
+                if (s > 0) sb.append("；子规则 ");
+                for (int i = 0; i < sub.predicates().size(); i++) {
+                    if (i > 0) sb.append(" 且 ");
+                    sb.append('`').append(sub.predicates().get(i).toText()).append('`');
+                }
+                sb.append("；KEYSEQ=").append(ApiSeq.seq1based(
+                        sub.keyColumns() != null ? sub.keyColumns() : cfg.keyColumns));
+                java.util.List<Integer> omit = sub.omitColumns() != null ? sub.omitColumns() : cfg.omitColumns;
+                java.util.List<Integer> ign = sub.ignoreColumns() != null ? sub.ignoreColumns() : cfg.ignoreColumns;
+                if (omit != null && !omit.isEmpty()) sb.append("；OMITSEQ=").append(ApiSeq.seq1based(omit));
+                if (ign != null && !ign.isEmpty()) sb.append("；IGNORESEQ=").append(ApiSeq.seq1based(ign));
             }
-            sb.append("；KEYSEQ=").append(ApiSeq.seq1based(
-                    grp.keyColumns() != null ? grp.keyColumns() : cfg.keyColumns));
-            java.util.List<Integer> omit = grp.omitColumns() != null ? grp.omitColumns() : cfg.omitColumns;
-            java.util.List<Integer> ign = grp.ignoreColumns() != null ? grp.ignoreColumns() : cfg.ignoreColumns;
-            if (omit != null && !omit.isEmpty()) sb.append("；OMITSEQ=").append(ApiSeq.seq1based(omit));
-            if (ign != null && !ign.isEmpty()) sb.append("；IGNORESEQ=").append(ApiSeq.seq1based(ign));
             if (summary != null && g < summary.condStats.size()) {
                 Summary.CondStat st = summary.condStats.get(g);
                 sb.append("（").append("A侧行 ").append(st.aRows()).append("，差异 ").append(st.diff())

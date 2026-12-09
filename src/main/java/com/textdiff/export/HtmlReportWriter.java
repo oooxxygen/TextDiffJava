@@ -279,15 +279,19 @@ footer { margin-top: 48px; padding-top: 14px; border-top: 1px solid var(--rule);
             com.textdiff.engine.CondGroup g = cfg.condGroups.get(gi);
             JobMeta.CondStat st = meta.condGroups.get(gi);
             StringBuilder d = new StringBuilder();
-            for (var p : g.predicates()) {
-                if (d.length() > 0) d.append("，");
-                d.append(p.toText());
+            for (int si = 0; si < g.subRules().size(); si++) {
+                com.textdiff.engine.CondGroup.SubRule sub = g.subRules().get(si);
+                if (si > 0) d.append("；子规则 ");
+                for (int pi = 0; pi < sub.predicates().size(); pi++) {
+                    if (pi > 0) d.append("，");
+                    d.append(sub.predicates().get(pi).toText());
+                }
+                d.append("；KEY=").append(seq1b(sub.keyColumns() != null ? sub.keyColumns() : cfg.keyColumns));
+                var omit = sub.omitColumns() != null ? sub.omitColumns() : cfg.omitColumns;
+                var ign = sub.ignoreColumns() != null ? sub.ignoreColumns() : cfg.ignoreColumns;
+                if (omit != null && !omit.isEmpty()) d.append("；OMIT=").append(seq1b(omit));
+                if (ign != null && !ign.isEmpty()) d.append("；IGN=").append(seq1b(ign));
             }
-            d.append("；KEY=").append(seq1b(g.keyColumns() != null ? g.keyColumns() : cfg.keyColumns));
-            var omit = g.omitColumns() != null ? g.omitColumns() : cfg.omitColumns;
-            var ign = g.ignoreColumns() != null ? g.ignoreColumns() : cfg.ignoreColumns;
-            if (omit != null && !omit.isEmpty()) d.append("；OMIT=").append(seq1b(omit));
-            if (ign != null && !ign.isEmpty()) d.append("；IGN=").append(seq1b(ign));
             sb.append("<span class=\"cr-item\"><b>COND").append(gi + 1).append("</b>");
             if (g.name() != null && !g.name().isEmpty()) sb.append("（").append(esc(g.name())).append("）");
             sb.append(' ').append(esc(d.toString()))

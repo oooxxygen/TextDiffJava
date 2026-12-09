@@ -32,16 +32,16 @@ class CondEngineTest {
         CondGroup g1 = cfg.condGroups.get(0);
         assertEquals("COND1", g1.name());
         assertEquals(1, g1.predicates().size());
-        assertEquals(List.of(2, 4, 6), g1.keyColumns());
-        assertEquals(List.of(7), g1.omitColumns());
-        assertNull(g1.ignoreColumns());
+        assertEquals(List.of(2, 4, 6), g1.subRules().get(0).keyColumns());
+        assertEquals(List.of(7), g1.subRules().get(0).omitColumns());
+        assertNull(g1.subRules().get(0).ignoreColumns());
         CondGroup g2 = cfg.condGroups.get(1);
         assertEquals("B组", g2.name());
         assertEquals(2, g2.predicates().size());
         assertEquals("5>=3", g2.predicates().get(0).toText());
         assertEquals("7=A*", g2.predicates().get(1).toText());
-        assertEquals(List.of(1, 2), g2.keyColumns());
-        assertNull(g2.omitColumns());
+        assertEquals(List.of(1, 2), g2.subRules().get(0).keyColumns());
+        assertNull(g2.subRules().get(0).omitColumns());
 
         // 回写：[] 段再现且再解析等价（往返无损；覆盖令牌规范化为 KEY=/OMITSEQ=/IGNORESEQ=）
         String out = Rules.toLegacyLine(cfg, true);
@@ -51,7 +51,8 @@ class CondEngineTest {
         assertEquals(cfg.condGroups.size(), rep.condGroups.size());
         for (int i = 0; i < cfg.condGroups.size(); i++) {
             assertEquals(cfg.condGroups.get(i).name(), rep.condGroups.get(i).name());
-            assertEquals(cfg.condGroups.get(i).keyColumns(), rep.condGroups.get(i).keyColumns());
+            assertEquals(cfg.condGroups.get(i).subRules().get(0).keyColumns(),
+                    rep.condGroups.get(i).subRules().get(0).keyColumns());
             assertEquals(cfg.condGroups.get(i).predicates().size(), rep.condGroups.get(i).predicates().size());
         }
     }
@@ -201,5 +202,125 @@ class CondEngineTest {
         assertEquals(1, sink.rows.size());
         assertEquals(Status.DIFF, sink.rows.get(0).status);
         assertEquals(0, sink.rows.get(0).cond, "重叠值 2 应按顺序落 C1（cond=0）而非 C2");
+    }
+
+    @Test
+    void 组内多子规则_解析回写往返() {
+        String line = "N:*:KEYSEQ=1[G@5=1:KEY=2||5>=3:OMITSEQ=3;IGNORESEQ=4]";
+        CompareConfig cfg = parse(line);
+        assertEquals(1, cfg.condGroups.size());
+        CondGroup g = cfg.condGroups.get(0);
+        assertEquals("G", g.name());
+        assertEquals(2, g.subRules().size());
+        assertEquals(1, g.subRules().get(0).predicates().size());
+        assertEquals(List.of(1), g.subRules().get(0).keyColumns());
+        assertNull(g.subRules().get(0).omitColumns());
+        assertNull(g.subRules().get(0).ignoreColumns());
+        assertEquals("5>=3", g.subRules().get(1).predicates().get(0).toText());
+        assertEquals(List.of(2), g.subRules().get(1).omitColumns());
+        assertEquals(List.of(3), g.subRules().get(1).ignoreColumns());
+
+        // 回写：|| 分隔再现且再解析等价（往返无损）
+        String out = Rules.toLegacyLine(cfg, true);
+        assertTrue(out.contains("[G@5=1:KEY=2||5>=3:OMITSEQ=3;IGNORESEQ=4]"), out);
+        CompareConfig rep = parse(out);
+        assertEquals(g.name(), rep.condGroups.get(0).name());
+        assertEquals(g.subRules().size(), rep.condGroups.get(0).subRules().size());
+        assertEquals(g.subRules().get(1).omitColumns(), rep.condGroups.get(0).subRules().get(1).omitColumns());
+        assertEquals(g.subRules().get(1).ignoreColumns(), rep.condGroups.get(0).subRules().get(1).ignoreColumns());
+
+        // 单子规则组输出与旧格式逐字符一致（不破坏既有配置）
+        CompareConfig single = parse("N:*:KEYSEQ=1[C@5<3:KEY=3/5/7;OMITSEQ=8]");
+        assertTrue(Rules.toLegacyLine(single, true).contains("[C@5<3:KEY=3/5/7;OMITSEQ=8]"),
+                Rules.toLegacyLine(single, true));
+    }
+
+    @Test
+    void 组内子规则_顺序首中生效() throws IOException {
+        // 列：1=id 2=type 3=val。子规则 1（2=1）KEY=1；子规则 2（2=2）KEY=2 —— 同组内首中生效
+        CompareConfig cfg = parse("N:*:KEYSEQ=1[G1@2=1:KEY=1||2=2:KEY=2]");
+        Path a = tmp.resolve("a.txt");
+        Path b = tmp.resolve("b.txt");
+        Files.writeString(a, String.join("\n",
+                "k1 | 1 | va",   // 子规则 1：键 k1
+                "k2 | 2 | va") + "\n", StandardCharsets.UTF_8); // 子规则 2：键 = col2 "2"
+        Files.writeString(b, String.join("\n",
+                "X9 | 1 | va",   // 子规则 1：键 X9 → 仅 B 存在（若误用子规则 2 键 = col2，会与 A 配对）
+                "k2 | 2 | va") + "\n", StandardCharsets.UTF_8); // 子规则 2：键 "2" → 与 A k2 行配对
+
+        ResultSink.ListSink sink = new ResultSink.ListSink();
+        CompareOutcome out = Comparator.compareFiles(a, b, cfg, sink,
+                Comparator.defaultMaxInMemoryBytes(), tmp);
+        Summary s = out.summary();
+        assertEquals(1, s.equal, "k2/type=2 行应经子规则 2（KEY=col2）配对"); // 键 "2"
+        assertEquals(0, s.diff);
+        assertEquals(1, s.onlyA, "A k1（子规则 1 键 k1）");
+        assertEquals(1, s.onlyB, "B X9（子规则 1 键 X9）");
+        // 全部行均落组 G1（cond=0；子规则选择不改变组标注）
+        for (RowDiff r : sink.rows) assertEquals(0, r.cond);
+    }
+
+    @Test
+    void 不等算子_尖括号等价与多值() {
+        // <> 等价 !=
+        assertTrue(CondPredicate.parse("5<>1/2").test(at(5, "3")));
+        assertFalse(CondPredicate.parse("5<>1/2").test(at(5, "1")));
+        assertFalse(CondPredicate.parse("5<>1/2").test(at(5, " 2 ")));
+        assertTrue(CondPredicate.parse("5<>1").test(at(5, "3")));
+        assertFalse(CondPredicate.parse("5<>1").test(at(5, "1")));
+        for (String v : new String[]{"1", "2", "9", "AB", ""}) {
+            assertEquals(CondPredicate.parse("5!=2").test(at(5, v)),
+                    CondPredicate.parse("5<>2").test(at(5, v)), "值 " + v + " 上 <> 与 != 不等价");
+        }
+        // 逗号多值（任一命中）
+        assertFalse(CondPredicate.parse("5<>1,2").test(at(5, "2")));
+        assertTrue(CondPredicate.parse("5<>1,2").test(at(5, "3")));
+        // 回写保留原文
+        assertEquals("5<>1/2", CondPredicate.parse("5<>1/2").toText());
+    }
+
+    @Test
+    void 范围算子_逗号多值任一命中() {
+        // GT：> 3 或 > 10 任一命中（数值语义）
+        assertTrue(CondPredicate.parse("5>3,10").test(at(5, "5")));
+        assertTrue(CondPredicate.parse("5>3,10").test(at(5, "11")));
+        assertFalse(CondPredicate.parse("5>3,10").test(at(5, "2")));
+        assertTrue(CondPredicate.parse("5>3,10").test(at(5, "9")));
+        // LT：< 3 或 < 8 任一命中
+        assertTrue(CondPredicate.parse("5<3,8").test(at(5, "5")));
+        assertTrue(CondPredicate.parse("5<3,8").test(at(5, "1")));
+        assertFalse(CondPredicate.parse("5<3,8").test(at(5, "9")));
+        // 单值行为与现状一致
+        assertTrue(CondPredicate.parse("5<3").test(at(5, "2")));
+        assertFalse(CondPredicate.parse("5<3").test(at(5, "4")));
+        // GE 多值
+        assertTrue(CondPredicate.parse("5>=3,10").test(at(5, "4")));
+        assertTrue(CondPredicate.parse("5>=3,10").test(at(5, "10")));
+        assertFalse(CondPredicate.parse("5>=3,10").test(at(5, "2")));
+        // 回写保留原文
+        assertEquals("5<3,8", CondPredicate.parse("5<3,8").toText());
+        // 条件文本解析：5<3,8 单谓词两 bound；后续可解析片段保持独立谓词
+        CompareConfig cfg = parse("N:*:KEYSEQ=1[G@5<3,8,7=A*:KEY=1]");
+        assertEquals(2, cfg.condGroups.get(0).subRules().get(0).predicates().size());
+        assertEquals("5<3,8", cfg.condGroups.get(0).subRules().get(0).predicates().get(0).toText());
+        assertEquals("7=A*", cfg.condGroups.get(0).subRules().get(0).predicates().get(1).toText());
+    }
+
+    @Test
+    void 校验_子规则数上限与缺覆盖令牌与竖线() {
+        // 子规则数超上限（21 条）
+        assertThrows(IllegalArgumentException.class,
+                () -> parse("N:*:KEYSEQ=1[G@5=1:KEY=1" + "||5=1:KEY=1".repeat(20) + "]"));
+        // 恰好 20 条在限内
+        CompareConfig ok = parse("N:*:KEYSEQ=1[G@5=1:KEY=1" + "||5=1:KEY=1".repeat(19) + "]");
+        assertEquals(20, ok.condGroups.get(0).subRules().size());
+        // 空子规则段（|| 后缺内容）
+        assertThrows(IllegalArgumentException.class, () -> parse("N:*:KEYSEQ=1[G@5=1:KEY=1||]"));
+        // 子规则缺覆盖令牌
+        assertThrows(IllegalArgumentException.class, () -> parse("N:*:KEYSEQ=1[G@5=1:KEY=1||5=2]"));
+        assertThrows(IllegalArgumentException.class, () -> parse("N:*:KEYSEQ=1[G@5=1||:KEY=1]"));
+        // 条件值含 | 字符（|| 为组内子规则分隔符，显式报错而非静默兼容）
+        assertThrows(IllegalArgumentException.class, () -> parse("N:*:KEYSEQ=1[G@5=/A|B/:KEY=1]"));
+        assertThrows(IllegalArgumentException.class, () -> parse("N:*:KEYSEQ=1[G@5=1/2|3:KEY=1]"));
     }
 }

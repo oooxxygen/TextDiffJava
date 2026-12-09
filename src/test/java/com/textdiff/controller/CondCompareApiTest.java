@@ -154,4 +154,78 @@ class CondCompareApiTest {
             }
         }
     }
+
+    @Test
+    void 配置保存_rules子规则_读取与Excel条件规则列回导() throws Exception {
+        String nick = "CONDSUB" + System.nanoTime();
+        // 新前端形状：每组 rules 子规则数组（两条子规则）
+        String body = "{\"nickname\":\"" + nick + "\",\"file_glob\":\"*\",\"key_seq\":\"1\","
+                + "\"delimiter\":\" | \",\"trailer_prefix\":\"|||||\","
+                + "\"cond_groups\":[{\"name\":\"G1\",\"rules\":["
+                + "{\"cond\":\"5=1\",\"key_seq\":\"2\",\"omit_seq\":null,\"ignore_seq\":null},"
+                + "{\"cond\":\"5>=3\",\"key_seq\":null,\"omit_seq\":\"3\",\"ignore_seq\":\"4\"}]}]}";
+        String seg = "[G1@5=1:KEY=2||5>=3:OMITSEQ=3;IGNORESEQ=4]";
+        try {
+            mvc.perform(post("/api/configs").contentType("application/json").content(body))
+                    .andExpect(status().isOk());
+            // manage 读回：rules 子规则形状 + 平铺镜像首子规则
+            String list = mvc.perform(get("/api/configs/manage").param("q", nick))
+                    .andExpect(status().isOk())
+                    .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+            assertTrue(list.contains("\"rules\":[{"), list);
+            assertTrue(list.contains("\"cond\":\"5=1\""), list);
+            assertTrue(list.contains("\"key_seq\":\"2\""), list);
+            assertTrue(list.contains("\"cond\":\"5>=3\""), list);
+            assertTrue(list.contains("\"omit_seq\":\"3\""), list);
+            assertTrue(list.contains("\"ignore_seq\":\"4\""), list);
+
+            // Excel 导出：生效配置 Sheet「条件规则」列含子规则段（|| 分隔）
+            byte[] xlsx = mvc.perform(get("/api/configs/export").param("fmt", "xlsx"))
+                    .andExpect(status().isOk())
+                    .andReturn().getResponse().getContentAsByteArray();
+            String condCell = null;
+            try (var wb = new org.apache.poi.xssf.usermodel.XSSFWorkbook(new java.io.ByteArrayInputStream(xlsx))) {
+                var sh = wb.getSheet("生效配置");
+                java.util.Map<String, Integer> col = new java.util.LinkedHashMap<>();
+                var head = sh.getRow(0);
+                for (int c = 0; c < head.getLastCellNum(); c++) {
+                    col.put(head.getCell(c).getStringCellValue().strip(), c);
+                }
+                assertTrue(col.containsKey("条件规则"), col.keySet().toString());
+                for (int r = 1; r <= sh.getLastRowNum(); r++) {
+                    var row = sh.getRow(r);
+                    if (row == null) continue;
+                    var nickCell = row.getCell(col.get("昵称"));
+                    if (nickCell != null && nick.equals(nickCell.getStringCellValue())) {
+                        condCell = row.getCell(col.get("条件规则")).getStringCellValue();
+                    }
+                }
+            }
+            assertNotNull(condCell, "导出中未找到昵称行");
+            assertTrue(condCell.contains("G1@5=1:KEY=2||5>=3:OMITSEQ=3;IGNORESEQ=4"), condCell);
+
+            // 回导：条件规则列重建 [] 段（current.conf 行含同段）
+            var importFile = new org.springframework.mock.web.MockMultipartFile(
+                    "file", "configs.xlsx",
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", xlsx);
+            mvc.perform(multipart("/api/configs/import-excel").file(importFile))
+                    .andExpect(status().isOk());
+            String raw = mvc.perform(get("/api/configs/raw").param("file", "current.conf"))
+                    .andExpect(status().isOk())
+                    .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+            assertTrue(raw.contains(seg), raw);
+        } finally {
+            try {
+                String list = mvc.perform(get("/api/configs/manage").param("q", nick))
+                        .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+                String file = list.replaceAll(".*\"_source\":\"([^\"]+)\".*", "$1");
+                long line = Long.parseLong(list.replaceAll(".*\"line_no\":(\\d+).*", "$1"));
+                mvc.perform(delete("/api/configs")
+                                .param("nickname", nick).param("source", file)
+                                .param("line_no", String.valueOf(line)))
+                        .andExpect(status().isOk());
+            } catch (Exception ignored) {
+            }
+        }
+    }
 }

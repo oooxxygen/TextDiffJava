@@ -8,49 +8,49 @@ import java.util.regex.Pattern;
 /**
  * 条件对比谓词：栏位号（1-based）+ 算子 + 值。解析即编译（通配/正则预编译，热路径零正则编译）。
  *
- * <p>算子（多值用 '/' 分隔，与 KEYSEQ 惯例一致）：
+ * <p>算子（多值用 '/' 或 ',' 分隔，任一命中即命中，OR）：
  * <ul>
- *   <li>{@code 栏位=值1/值2} —— strip 后精确相等，任一命中；值含 {@code *} {@code ?} 按通配解释；
+ *   <li>{@code 栏位=值1/值2,值3} —— strip 后精确相等，任一命中；值含 {@code *} {@code ?} 按通配解释；
  *       值整体以 {@code /…/} 包裹时按正则整匹配；</li>
- *   <li>{@code 栏位!=值1/值2} —— 不在值列表中（值语法同上）；</li>
- *   <li>{@code 栏位<3}（{@code <=} {@code >} {@code >=}）—— 两侧均可转数字时按数值比较，
- *       否则按字符串字面量（字典序）比较；仅接受单值；</li>
+ *   <li>{@code 栏位!=值1,值2}（{@code <>} 等价 {@code !=}）—— 不在值列表中（值语法同上）；</li>
+ *   <li>{@code 栏位<3,8}（{@code <=} {@code >} {@code >=}）—— 两侧均可转数字时按数值比较，
+ *       否则按字符串字面量（字典序）比较；多值任一命中即命中（OR）。</li>
  * </ul>
  * 行取值 strip 后参与判定；短行缺栏（栏位号越界）判不命中（该行落后续组/兜底组）。
- * 值不支持 {@code @ ;} 字符；方括号须成对（正则字符类 {@code [0-9]} 合法）；'/' 与 ',' 为分隔符。
+ * 值不支持 {@code @ ; |} 字符；方括号须成对（正则字符类 {@code [0-9]} 合法）；'/' 与 ',' 为分隔符。
  */
 public final class CondPredicate {
     /** 算子。 */
     public enum Op { EQ, NE, LT, LE, GT, GE }
 
-    private static final Pattern OPS = Pattern.compile("^(\\d+)\\s*(!=|<=|>=|=|<|>)\\s*(.+)$");
+    private static final Pattern OPS = Pattern.compile("^(\\d+)\\s*(!=|<>|<=|>=|=|<|>)\\s*(.+)$");
 
-    private final int fieldNo;              // 1-based
+    private final int fieldNo;                   // 1-based
     private final Op op;
-    private final List<ValueMatcher> values; // EQ/NE 用
-    private final String bound;              // LT/LE/GT/GE 单值
-    private final String text;               // 原文（规范化回写用）
+    private final List<ValueMatcher> values;     // EQ/NE 用
+    private final List<String> bounds;           // LT/LE/GT/GE 用（多值任一命中）
+    private final String text;                   // 原文（规范化回写用）
 
-    private CondPredicate(int fieldNo, Op op, List<ValueMatcher> values, String bound, String text) {
+    private CondPredicate(int fieldNo, Op op, List<ValueMatcher> values, List<String> bounds, String text) {
         this.fieldNo = fieldNo;
         this.op = op;
         this.values = values;
-        this.bound = bound;
+        this.bounds = bounds;
         this.text = text;
     }
 
-    /** 解析谓词文本（如 {@code 5=1/2/3}、{@code 5<3}、{@code 7=A*}、{@code 5=/^AB[0-9]+/}）。 */
+    /** 解析谓词文本（如 {@code 5=1/2/3}、{@code 5<3,8}、{@code 7=A*}、{@code 5=/^AB[0-9]+/}）。 */
     public static CondPredicate parse(String raw) {
         String s = raw.strip();
         java.util.regex.Matcher m = OPS.matcher(s);
         if (!m.matches()) {
             throw new IllegalArgumentException(
-                    "条件谓词格式错误（应为 栏位号算子值，如 5=1/2/3、5<3、7=A*、5=/^AB/）: " + raw);
+                    "条件谓词格式错误（应为 栏位号算子值，如 5=1/2/3、5<3,8、7=A*、5=/^AB/）: " + raw);
         }
         int fieldNo = Integer.parseInt(m.group(1));
         if (fieldNo < 1) throw new IllegalArgumentException("条件栏位号必须 >= 1: " + raw);
         Op op = switch (m.group(2)) {
-            case "!=" -> Op.NE;
+            case "!=", "<>" -> Op.NE;
             case "<=" -> Op.LE;
             case ">=" -> Op.GE;
             case "=" -> Op.EQ;
@@ -77,7 +77,7 @@ public final class CondPredicate {
                     throw new IllegalArgumentException("条件正则非法: " + raw + "（" + e.getDescription() + "）");
                 }
             } else {
-                for (String v : val.split("/", -1)) {
+                for (String v : val.split("[/,]", -1)) {
                     v = v.strip();
                     if (v.isEmpty()) throw new IllegalArgumentException("条件值列表含空值: " + raw);
                     vals.add(ValueMatcher.of(v));
@@ -85,11 +85,19 @@ public final class CondPredicate {
             }
             return new CondPredicate(fieldNo, op, List.copyOf(vals), null, s);
         }
-        // 比较算子：单值（OPS 要求非空，'/' 为多值分隔符不属于比较算子）
-        if (val.indexOf('/') >= 0) {
-            throw new IllegalArgumentException("比较算子（< <= > >=）只接受单值: " + raw);
+        // 比较算子：',' 分隔多值，任一命中即命中（OR）；单值时行为与单 bound 一致
+        List<String> bounds = new ArrayList<>();
+        for (String b : val.split(",", -1)) {
+            b = b.strip();
+            if (b.isEmpty()) throw new IllegalArgumentException("条件值列表含空值: " + raw);
+            bounds.add(b);
         }
-        return new CondPredicate(fieldNo, op, null, val, s);
+        return new CondPredicate(fieldNo, op, null, List.copyOf(bounds), s);
+    }
+
+    /** 片段是否可独立解析为谓词（条件文本 ',' 切分归并用：不可独立解析的片段并入前一谓词的值）。 */
+    static boolean isPredicate(String s) {
+        return OPS.matcher(s.strip()).matches();
     }
 
     /** 行级判定：短行缺栏判 false。 */
@@ -100,10 +108,7 @@ public final class CondPredicate {
         return switch (op) {
             case EQ -> anyMatch(v);
             case NE -> !anyMatch(v);
-            case LT -> cmp(v) < 0;
-            case LE -> cmp(v) <= 0;
-            case GT -> cmp(v) > 0;
-            case GE -> cmp(v) >= 0;
+            case LT, LE, GT, GE -> anyBoundHit(v);
         };
     }
 
@@ -127,8 +132,23 @@ public final class CondPredicate {
         return false;
     }
 
+    /** 范围算子多值 OR：任一 bound 按算子方向命中即 true。 */
+    private boolean anyBoundHit(String v) {
+        for (String b : bounds) {
+            int c = cmp(v, b);
+            boolean hit = switch (op) {
+                case LT -> c < 0;
+                case LE -> c <= 0;
+                case GT -> c > 0;
+                default -> c >= 0;
+            };
+            if (hit) return true;
+        }
+        return false;
+    }
+
     /** 数值优先、字典序兜底的比较（两侧均可转数字 → 数值；否则字符串字面量）。 */
-    private int cmp(String v) {
+    private int cmp(String v, String bound) {
         String b = bound.strip();
         BigDecimal a1 = tryNum(v), a2 = tryNum(b);
         if (a1 != null && a2 != null) return a1.compareTo(a2);

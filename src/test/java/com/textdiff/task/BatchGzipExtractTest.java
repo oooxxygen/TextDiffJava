@@ -115,6 +115,40 @@ class BatchGzipExtractTest {
         }
     }
 
+    @Test
+    void 同批次两个配置命中同一逻辑gz_按作业隔离互不覆盖(@TempDir Path dir) throws Exception {
+        Path dirA = dir.resolve("A");
+        Path dirB = dir.resolve("B");
+        Files.createDirectories(dirA);
+        Files.createDirectories(dirB);
+        // 同逻辑名 gz；A 侧内容较大制造解压时间窗（旧实现共享解压目标 → 并发互相截断偶发失败）
+        StringBuilder big = new StringBuilder();
+        for (int i = 0; i < 50000; i++) big.append("K").append(i % 500).append(",1\n");
+        gz(dirA.resolve("t1.ew1.gz"), big.toString());
+        gz(dirB.resolve("t1.ew1.gz"), "K1,1\nK2,2\n");
+        // 两个配置 glob 均命中同一逻辑 gz → 两个作业
+        List<String> configLines = List.of(
+                "TESTA:t1.ew1:KEYSEQ=1:DELIM=,:PRISEQ=1",
+                "TESTB:t1.ew1:KEYSEQ=1:DELIM=,:PRISEQ=2");
+        try (DualJobStore store = new DualJobStore(dir.resolve("store"), false);
+             JobManager mgr = new JobManager(store, dir.resolve("results"),
+                     new EngineConfig(2, EngineConfig.DEFAULT_MAX_IN_MEMORY_BYTES, "./temp", 4));
+             ExtractService svc = new ExtractService(store, mgr,
+                     new AppPaths(dir, dir), fakeAppConfig())) {
+            mgr.extractService = svc;
+            BatchRecord batch = mgr.createBatch(dirA, dirB, configLines);
+            assertTrue(mgr.awaitIdle(60, TimeUnit.SECONDS), "作业未在时限内完成");
+            List<JobRecord> children = mgr.listJobs(batch.id);
+            assertEquals(2, children.size());
+            for (JobRecord j : children) {
+                assertEquals(JobRecord.DONE, j.status, j.id + " " + j.error);
+            }
+            BatchRecord fresh = store.getBatch(batch.id);
+            assertTrue(fresh.extractFailed == null || fresh.extractFailed.isEmpty(),
+                    fresh.extractFailed == null ? "" : fresh.extractFailed.toString());
+        }
+    }
+
     private static AppConfig fakeAppConfig() {
         return new AppConfig(
                 new com.textdiff.config.ServerConfig("127.0.0.1", 0),

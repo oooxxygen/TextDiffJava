@@ -805,7 +805,7 @@ public class ConfigController {
             var sh1 = wb.createSheet("生效配置");
             java.util.List<String> heads = java.util.List.of("配置文件", "昵称", "文件名通配", "主键栏位",
                     "跳过栏位", "忽略栏位", "分隔符", "编码A", "编码B", "来源A", "来源B",
-                    "折叠行前缀", "优先级", "增量栏位", "列名字段", "修改时间");
+                    "折叠行前缀", "优先级", "增量栏位", "列名字段", "条件规则", "修改时间");
             var r0 = sh1.createRow(0);
             for (int c = 0; c < heads.size(); c++) r0.createCell(c).setCellValue(heads.get(c));
             int r = 1;
@@ -830,11 +830,14 @@ public class ConfigController {
                     row.createCell(13).setCellValue(cfg.incrFields.isEmpty() ? ""
                             : Rules.addmod1based(cfg.incrFields));
                     row.createCell(14).setCellValue(String.join("\n", cfg.columnNames));
-                    row.createCell(15).setCellValue(mtimeText(v[1]));
+                    row.createCell(15).setCellValue(condRuleCellText(cfg));
+                    row.createCell(16).setCellValue(mtimeText(v[1]));
                 } catch (RuntimeException ignored) {
                 }
             }
-            for (int c = 0; c < heads.size(); c++) sh1.setColumnWidth(c, c == 14 ? 40 * 256 : 18 * 256);
+            for (int c = 0; c < heads.size(); c++) {
+                sh1.setColumnWidth(c, c == 14 ? 40 * 256 : c == 15 ? 30 * 256 : 18 * 256);
+            }
 
             var sh2 = wb.createSheet("基线对比");
             java.util.List<String> h2 = java.util.List.of("昵称", "基线", "目录配置", "状态");
@@ -874,6 +877,17 @@ public class ConfigController {
 
     private static String strOrEmpty(String s) {
         return s == null ? "" : s;
+    }
+
+    /** 「条件规则」列文本：每 {@code 组名@子规则||子规则}（去掉 [] 段外框）一行一组，多组 \n join。 */
+    private static String condRuleCellText(CompareConfig cfg) {
+        if (!cfg.condEnabled()) return "";
+        List<String> groups = new ArrayList<>();
+        for (com.textdiff.engine.CondGroup g : cfg.condGroups) {
+            String t = com.textdiff.engine.Rules.condGroupText(g);
+            groups.add(t.substring(1, t.length() - 1)); // 去 [] 外框（组名空 = @ 前空，回导无歧义）
+        }
+        return String.join("\n", groups);
     }
 
     /**
@@ -935,6 +949,16 @@ public class ConfigController {
                             if (!n.strip().isEmpty()) names.add(n.strip());
                         }
                         if (!names.isEmpty()) sb.append(":COLS=").append(Rules.encodeStringList(names));
+                    }
+                    // 条件规则列（条件规则可回导；段最后追加，parseLegacy 剥 [] 段后再按令牌解析）
+                    String condCol = cellStr(row, col.get("条件规则"));
+                    if (!condCol.strip().isEmpty()) {
+                        for (String seg : condCol.split("\n")) {
+                            String s = seg.strip();
+                            if (s.isEmpty()) continue;
+                            if (s.indexOf('@') < 0) s = "@" + s; // 无组名段补空组名（@ 前）
+                            sb.append('[').append(s).append(']');
+                        }
                     }
                     CompareConfig cfg = Rules.parseLegacy(sb.toString(),
                             ApiPayloads.JobDefaults.DELIM, ApiPayloads.JobDefaults.TRAILER);

@@ -56,46 +56,86 @@ final class ApiPayloads {
     }
 
     /**
-     * 条件组定义（[] 段）→ 编辑器行列表：name/cond/key_seq/omit_seq/ignore_seq。
-     * key/omit/ignore 为 null = 继承顶层令牌（与引擎继承语义一致）。
+     * 条件组定义（[] 段）→ 编辑器行列表：name + rules 子规则数组（cond/key_seq/omit_seq/ignore_seq）
+     * + 平铺四字段镜像首个子规则（旧前端兼容）。key/omit/ignore 为 null = 继承顶层令牌（与引擎继承语义一致）。
      */
     static List<Map<String, Object>> condDefsOf(CompareConfig cfg) {
         List<Map<String, Object>> defs = new ArrayList<>();
         for (CondGroup g : cfg.condGroups) {
             Map<String, Object> d = new LinkedHashMap<>();
             d.put("name", g.name() == null || g.name().isEmpty() ? null : g.name());
-            List<String> preds = new ArrayList<>();
-            for (CondPredicate p : g.predicates()) preds.add(p.toText());
-            d.put("cond", String.join(",", preds));
-            d.put("key_seq", g.keyColumns() != null ? seq1based(g.keyColumns()) : null);
-            d.put("omit_seq", g.omitColumns() != null ? seq1based(g.omitColumns()) : null);
-            d.put("ignore_seq", g.ignoreColumns() != null ? seq1based(g.ignoreColumns()) : null);
+            List<Map<String, Object>> rules = new ArrayList<>();
+            for (CondGroup.SubRule s : g.subRules()) {
+                Map<String, Object> r = new LinkedHashMap<>();
+                List<String> preds = new ArrayList<>();
+                for (CondPredicate p : s.predicates()) preds.add(p.toText());
+                r.put("cond", String.join(",", preds));
+                r.put("key_seq", s.keyColumns() != null ? seq1based(s.keyColumns()) : null);
+                r.put("omit_seq", s.omitColumns() != null ? seq1based(s.omitColumns()) : null);
+                r.put("ignore_seq", s.ignoreColumns() != null ? seq1based(s.ignoreColumns()) : null);
+                rules.add(r);
+            }
+            d.put("rules", rules);
+            // 平铺镜像首个子规则（旧前端/徽章悬浮读取兼容）
+            CondGroup.SubRule first = g.subRules().get(0);
+            d.put("cond", rules.get(0).get("cond"));
+            d.put("key_seq", first.keyColumns() != null ? seq1based(first.keyColumns()) : null);
+            d.put("omit_seq", first.omitColumns() != null ? seq1based(first.omitColumns()) : null);
+            d.put("ignore_seq", first.ignoreColumns() != null ? seq1based(first.ignoreColumns()) : null);
             defs.add(d);
         }
         return defs;
     }
 
     /**
-     * 结构化条件组（编辑器行：name/cond/key_seq/omit_seq/ignore_seq）→ 追加 {@code [组名@条件:KEY=..;…]}
-     * 段；空条件行跳过。随后的 parseLegacy 统一解析校验（非法即 400）。
+     * 结构化条件组 → 追加 {@code [组名@条件:KEY=..;…||条件:KEY=..;…]} 段。每组优先读
+     * {@code rules} 子规则数组（新前端形状）；无 rules 时回退平铺四字段构造单子规则（旧前端兼容）。
+     * 空条件行/组跳过；子规则缺覆盖令牌由 parseLegacy 报 400。
      */
     static void appendCondSegments(StringBuilder sb, List<Map<String, Object>> groups) {
         if (groups == null) return;
         for (Map<String, Object> g : groups) {
             if (g == null) continue;
-            String cond = str(g.get("cond"));
-            if (cond == null || cond.isBlank()) continue;
+            List<Map<String, Object>> subs = rulesOf(g);
+            if (subs == null) {
+                String cond = str(g.get("cond"));
+                if (cond == null || cond.isBlank()) continue;
+                subs = List.of(g); // 平铺四字段 = 单子规则
+            }
+            StringBuilder seg = new StringBuilder();
+            boolean any = false;
+            for (Map<String, Object> s : subs) {
+                String cond = str(s.get("cond"));
+                if (cond == null || cond.isBlank()) continue; // 空/全空子规则跳过（前端已过滤，双保险）
+                if (any) seg.append("||");
+                any = true;
+                seg.append(cond.strip()).append(':');
+                List<String> ovr = new ArrayList<>();
+                String k = str(s.get("key_seq"));
+                String om = str(s.get("omit_seq"));
+                String ig = str(s.get("ignore_seq"));
+                if (k != null && !k.isBlank()) ovr.add("KEY=" + k.strip());
+                if (om != null && !om.isBlank()) ovr.add("OMITSEQ=" + om.strip());
+                if (ig != null && !ig.isBlank()) ovr.add("IGNORESEQ=" + ig.strip());
+                seg.append(String.join(";", ovr));
+            }
+            if (!any) continue; // 组内无有效子规则 → 跳过该组
             String name = str(g.get("name"));
-            sb.append('[').append(name == null ? "" : name.strip()).append('@').append(cond.strip()).append(':');
-            List<String> ovr = new ArrayList<>();
-            String k = str(g.get("key_seq"));
-            String om = str(g.get("omit_seq"));
-            String ig = str(g.get("ignore_seq"));
-            if (k != null && !k.isBlank()) ovr.add("KEY=" + k.strip());
-            if (om != null && !om.isBlank()) ovr.add("OMITSEQ=" + om.strip());
-            if (ig != null && !ig.isBlank()) ovr.add("IGNORESEQ=" + ig.strip());
-            sb.append(String.join(";", ovr)).append(']');
+            sb.append('[').append(name == null ? "" : name.strip()).append('@').append(seg).append(']');
         }
+    }
+
+    /** 组 map 的 rules 子规则列表（List&lt;Map&gt; 形状校验；无/非法返回 null）。 */
+    @SuppressWarnings("unchecked")
+    private static List<Map<String, Object>> rulesOf(Map<String, Object> g) {
+        Object raw = g.get("rules");
+        if (!(raw instanceof List<?> l) || l.isEmpty()) return null;
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Object o : l) {
+            if (!(o instanceof Map)) return null;
+            out.add((Map<String, Object>) o);
+        }
+        return out.isEmpty() ? null : out;
     }
 
     private static String str(Object o) {

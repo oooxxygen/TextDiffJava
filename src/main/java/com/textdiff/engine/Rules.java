@@ -145,6 +145,12 @@ public final class Rules {
     /** 条件对比组数软上限（每桶独立 KeyIndex，过多组放大内存/对比开销）。 */
     public static final int COND_GROUP_CAP = 20;
 
+    /** 条件组内子规则数软上限（组内顺序首中路由；过深组放大逐行求值开销）。 */
+    public static final int COND_SUBRULE_CAP = 20;
+
+    /** 组内子规则分隔符（条件值不支持 '|'，见 parseCondGroup 校验）。 */
+    private static final String SUBRULE_SEP = "||";
+
     private record CondSplit(String base, List<String> groups) {}
 
     /**
@@ -190,7 +196,10 @@ public final class Rules {
     private static final Pattern COND_OVERRIDE_ANCHOR =
             Pattern.compile(":(KEYSEQ|KEY|OMITSEQ|IGNORESEQ)=");
 
-    /** 解析单条件段：{@code 组名@条件1,条件2:KEY=..;OMITSEQ=..;IGNORESEQ=..}。 */
+    /**
+     * 解析单条件段：{@code 组名@条件1,条件2:KEY=..;OMITSEQ=..;IGNORESEQ=..}，组内可用
+     * {@code ||} 分隔多条「条件 → 覆盖」子规则（顺序首中生效）。
+     */
     private static CondGroup parseCondGroup(String seg) {
         int at = seg.indexOf('@');
         if (at < 0) {
@@ -198,19 +207,33 @@ public final class Rules {
         }
         String name = seg.substring(0, at).strip();
         String rest = seg.substring(at + 1);
-        java.util.regex.Matcher m = COND_OVERRIDE_ANCHOR.matcher(rest);
+        String[] parts = rest.split("\\|\\|", -1); // 保留空段以报错
+        if (parts.length > COND_SUBRULE_CAP) {
+            throw new IllegalArgumentException(
+                    "条件组子规则数量超上限 " + COND_SUBRULE_CAP + ": " + parts.length + "（[" + seg + "]）");
+        }
+        List<CondGroup.SubRule> subs = new ArrayList<>();
+        for (String part : parts) {
+            if (part.indexOf('|') >= 0) {
+                throw new IllegalArgumentException("条件值不支持 | 字符（|| 为组内子规则分隔符）: [" + seg + "]");
+            }
+            subs.add(parseSubRule(part, seg));
+        }
+        return new CondGroup(name, List.copyOf(subs));
+    }
+
+    /** 解析单条子规则：{@code 条件1,条件2:KEY=..;OMITSEQ=..;IGNORESEQ=..}。 */
+    private static CondGroup.SubRule parseSubRule(String part, String seg) {
+        java.util.regex.Matcher m = COND_OVERRIDE_ANCHOR.matcher(part);
         if (!m.find()) {
             throw new IllegalArgumentException(
-                    "条件段缺少覆盖令牌（应为 组名@条件:KEY=..或:OMITSEQ=..或:IGNORESEQ=..）: [" + seg + "]");
+                    "条件段子规则缺少覆盖令牌（应为 条件:KEY=..或:OMITSEQ=..或:IGNORESEQ=..）: [" + seg + "]");
         }
-        String condPart = rest.substring(0, m.start());
-        String overridePart = rest.substring(m.start() + 1); // 越过 ':'——首个覆盖令牌带键名（KEY=..）
-        List<CondPredicate> preds = new ArrayList<>();
-        for (String p : condPart.split(",", -1)) {
-            if (!p.isBlank()) preds.add(CondPredicate.parse(p.strip()));
-        }
+        String condPart = part.substring(0, m.start());
+        String overridePart = part.substring(m.start() + 1); // 越过 ':'——首个覆盖令牌带键名（KEY=..）
+        List<CondPredicate> preds = parseCondPredicates(condPart, seg);
         if (preds.isEmpty()) {
-            throw new IllegalArgumentException("条件段无条件谓词: [" + seg + "]");
+            throw new IllegalArgumentException("条件段子规则无条件谓词: [" + seg + "]");
         }
         List<Integer> key = null, omit = null, ign = null;
         for (String tok : overridePart.split(";")) {
@@ -234,21 +257,56 @@ public final class Rules {
                 throw new IllegalArgumentException("条件组令牌值非法（组内不支持 CTIS 子字段标签）: " + tok);
             }
         }
-        return new CondGroup(name, List.copyOf(preds), key, omit, ign);
+        return new CondGroup.SubRule(List.copyOf(preds), key, omit, ign);
     }
 
-    /** 条件组 → 配置行 {@code [组名@条件:覆盖令牌;…]} 段（parseLegacy 往返无损）。 */
+    /**
+     * 条件文本 → 谓词列表。',' 既是谓词分隔符又是算子值的多值分隔符：切分后不可独立解析为谓词的
+     * 片段（如 {@code 5<3,8} 的 {@code 8}、{@code 5=1,2} 的 {@code 2}）并入前一谓词作多值；
+     * 可独立解析的片段（如 {@code 7=A*}）保持独立谓词。空片段跳过（与既有语义一致）。
+     */
+    private static List<CondPredicate> parseCondPredicates(String condPart, String seg) {
+        List<String> raws = new ArrayList<>();
+        for (String frag : condPart.split(",", -1)) {
+            String tok = frag.strip();
+            if (tok.isEmpty()) continue;
+            if (!raws.isEmpty() && !CondPredicate.isPredicate(tok)) {
+                raws.set(raws.size() - 1, raws.get(raws.size() - 1) + "," + tok);
+            } else {
+                raws.add(tok);
+            }
+        }
+        List<CondPredicate> preds = new ArrayList<>();
+        for (String raw : raws) {
+            try {
+                preds.add(CondPredicate.parse(raw));
+            } catch (RuntimeException e) {
+                throw new IllegalArgumentException("条件段 [" + seg + "] " + e.getMessage());
+            }
+        }
+        return preds;
+    }
+
+    /**
+     * 条件组 → 配置行 {@code [组名@条件:覆盖令牌;…||条件:覆盖令牌;…]} 段（parseLegacy 往返无损；
+     * 单子规则输出与旧格式逐字符一致）。
+     */
     public static String condGroupText(CondGroup g) {
         StringBuilder sb = new StringBuilder("[");
         sb.append(g.name() == null ? "" : g.name()).append('@');
-        List<String> preds = new ArrayList<>();
-        for (CondPredicate p : g.predicates()) preds.add(p.toText());
-        sb.append(String.join(",", preds)).append(':');
-        List<String> ovr = new ArrayList<>();
-        if (g.keyColumns() != null) ovr.add("KEY=" + seq1based(g.keyColumns()));
-        if (g.omitColumns() != null) ovr.add("OMITSEQ=" + seq1based(g.omitColumns()));
-        if (g.ignoreColumns() != null) ovr.add("IGNORESEQ=" + seq1based(g.ignoreColumns()));
-        sb.append(String.join(";", ovr)).append(']');
+        List<String> subs = new ArrayList<>();
+        for (CondGroup.SubRule s : g.subRules()) {
+            List<String> preds = new ArrayList<>();
+            for (CondPredicate p : s.predicates()) preds.add(p.toText());
+            StringBuilder sub = new StringBuilder(String.join(",", preds)).append(':');
+            List<String> ovr = new ArrayList<>();
+            if (s.keyColumns() != null) ovr.add("KEY=" + seq1based(s.keyColumns()));
+            if (s.omitColumns() != null) ovr.add("OMITSEQ=" + seq1based(s.omitColumns()));
+            if (s.ignoreColumns() != null) ovr.add("IGNORESEQ=" + seq1based(s.ignoreColumns()));
+            sub.append(String.join(";", ovr));
+            subs.add(sub.toString());
+        }
+        sb.append(String.join(SUBRULE_SEP, subs)).append(']');
         return sb.toString();
     }
 
