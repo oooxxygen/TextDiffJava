@@ -14,25 +14,32 @@ import java.util.List;
 
 /**
  * 自定义格式对比差异 CSV（【自定义格式对比】结果页导出）：
- * 仅导出「单侧不匹配段」与「有差异段」；差异段一条差异行一行，单侧段整段一条（段内换行保留）。
- * UTF-8 带 BOM。
+ * 同时导出「原段」（section=segment）与「跨段:61」（section=scene61）两类结果的
+ * 「有差异」与「单侧不匹配」行；差异行一条差异行一行，单侧整块/整段一条（换行保留）。
+ * 表头第 2 列「对比范围」区分来源（原段 / 跨段:61）。UTF-8 带 BOM。
  */
 public final class CustomDiffCsv {
     private CustomDiffCsv() {}
 
     public static void write(Path file, List<RowDiff> rows) {
         try (BufferedWriter w = newBomWriter(file)) {
-            w.write("状态,主键,段内行号,A内容,B内容\r\n");
+            w.write("状态,对比范围,主键,段内行号,A内容,B内容\r\n");
             for (RowDiff r : rows) {
-                if (!CustomCompareEngine.SECTION.equals(r.section)) continue;
+                boolean seg = CustomCompareEngine.SECTION.equals(r.section);
+                if (!seg && !CustomCompareEngine.SECTION61.equals(r.section)) continue;
+                String scope = seg ? "原段" : "跨段:61";
                 if (Status.UNMATCHED_A.equals(r.status)) {
                     w.write("unmatched_a,");
+                    w.write(scope);
+                    w.write(',');
                     w.write(escape(r.key));
                     w.write(",,");
                     w.write(escape(join(r.aCols)));
                     w.write(",\r\n");
                 } else if (Status.UNMATCHED_B.equals(r.status)) {
                     w.write("unmatched_b,");
+                    w.write(scope);
+                    w.write(',');
                     w.write(escape(r.key));
                     w.write(",,,");
                     w.write(escape(join(r.bCols)));
@@ -40,6 +47,8 @@ public final class CustomDiffCsv {
                 } else if (Status.DIFF.equals(r.status)) {
                     for (int col : r.diffCols) {
                         w.write("diff,");
+                        w.write(scope);
+                        w.write(',');
                         w.write(escape(r.key));
                         w.write(',');
                         w.write(String.valueOf(col + 1));

@@ -260,4 +260,70 @@ class SceneSorterTest {
         assertEquals(List.of(":61:20250101DEBIT100,", "/000012642/INV1"),
                 raw.segments().get(0).lines().subList(3, 5));
     }
+
+    // ---- split（跨段 :61 核对共用的块拆分 API）----
+
+    @Test
+    void split_块边界_键提取_前后缀保留() {
+        SceneSorter.SceneParts p = SceneSorter.split(ORIGINAL, SceneSorter.compile("/[0-9]{9}/"), END);
+        // 段首散行 = 未进入任何块前的行；:20: 本身也是场次行 → 独立块
+        assertEquals(List.of("{4:"), p.prefix());
+        assertEquals(3, p.blocks().size());
+        assertEquals(":20:", p.blocks().get(0).tag());
+        assertEquals(List.of(":20:REF001"), p.blocks().get(0).lines());
+        // 块 = :61: 场次行 + 续行；结束式行 -} 起全部进 suffix
+        assertEquals(":61:", p.blocks().get(1).tag());
+        assertEquals(List.of(":61:20250101DEBIT100,", "/000012642/INV1"), p.blocks().get(1).lines());
+        assertEquals("000012642", p.blocks().get(1).key());
+        assertEquals(":61:", p.blocks().get(2).tag());
+        assertEquals(List.of(":61:20241231CREDIT50,", "/000099999/INV2"), p.blocks().get(2).lines());
+        assertEquals("000099999", p.blocks().get(2).key());
+        assertEquals(List.of("-}"), p.suffix());
+        // 拼回 = 原序列
+        List<String> rejoined = new java.util.ArrayList<>(p.prefix());
+        p.blocks().forEach(b -> rejoined.addAll(b.lines()));
+        rejoined.addAll(p.suffix());
+        assertEquals(ORIGINAL, rejoined);
+    }
+
+    @Test
+    void split_字母尾标签不另起块_随前块() {
+        // 场次行规则 ^:(\d{2,}): 不命中 ":62F:"（数字后带字母）→ 该行并入前一个 :61 块，与重排行为同源
+        List<String> seg = List.of(
+                ":61:20250101A,",
+                "/000012642/",
+                ":62F:D260801CNY1,",
+                "-}");
+        SceneSorter.SceneParts p = SceneSorter.split(seg, SceneSorter.compile("/[0-9]{9}/"), END);
+        assertEquals(1, p.blocks().size());
+        assertEquals(":61:", p.blocks().get(0).tag());
+        assertEquals(List.of(":61:20250101A,", "/000012642/", ":62F:D260801CNY1,"), p.blocks().get(0).lines());
+        assertEquals("000012642", p.blocks().get(0).key());
+        assertEquals(List.of("-}"), p.suffix());
+    }
+
+    @Test
+    void split_正则不命中_键为null() {
+        SceneSorter.SceneParts p = SceneSorter.split(List.of(":61:ZZZZZ,"), SceneSorter.compile("/[0-9]{9}/"), END);
+        assertEquals(1, p.blocks().size());
+        assertNull(p.blocks().get(0).key());
+    }
+
+    @Test
+    void split_无场次块_全部进前缀() {
+        List<String> seg = List.of("{4:", "FREE", "-}");
+        SceneSorter.SceneParts p = SceneSorter.split(seg, SceneSorter.compile("1,1~2"), END);
+        assertTrue(p.blocks().isEmpty());
+        assertEquals(seg, p.prefix());
+        assertTrue(p.suffix().isEmpty());
+    }
+
+    @Test
+    void split_无结束式_尾行随最后一块() {
+        List<String> seg = List.of(":61:20250101A,", "/000012642/", "FREE");
+        SceneSorter.SceneParts p = SceneSorter.split(seg, SceneSorter.compile("/[0-9]{9}/"), null);
+        assertEquals(1, p.blocks().size());
+        assertEquals(List.of(":61:20250101A,", "/000012642/", "FREE"), p.blocks().get(0).lines());
+        assertTrue(p.suffix().isEmpty());
+    }
 }

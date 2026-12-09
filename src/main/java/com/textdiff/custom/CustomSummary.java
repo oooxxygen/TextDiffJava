@@ -12,7 +12,23 @@ public final class CustomSummary {
     public long keyMissA, keyMissB;
     /** 首段之前 / 末段之后的残行数（按侧）。 */
     public long headLinesA, headLinesB, tailLinesA, tailLinesB;
-    /** 本次对比使用的格式配置回显。 */
-    public String startPattern, endPattern, keyPattern;
+    /** 本次对比使用的格式配置回显（scene_sort 同时是跨段 :61 流水号的提取键来源）。 */
+    public String startPattern, endPattern, keyPattern, sceneSort;
+    /** 跨段 :61 流水核对统计；未配置主键式或场次排序键时为 null（不生成跨段结果）。 */
+    public Scene61 scene61;
     public List<String> warnings = new ArrayList<>();
+
+    /** 跨段 :61 流水核对统计（section="scene61" 结果区）。全部为块数/结果行数。 */
+    public static final class Scene61 {
+        /** 解析到的 :61 块数（按侧）。 */
+        public long blocksA, blocksB;
+        /** 配对结果：完全一致 / 有差异 / 单侧不匹配（单侧含流水号未提取、归属主键未提取与重复身份）。 */
+        public long equal, diff, onlyA, onlyB;
+        /** 流水号未提取的 :61 块数（场次排序键未命中，按侧）。 */
+        public long keyMissingA, keyMissingB;
+        /** 归属主键未提取段内的 :61 块数（主键式未命中，按侧）。 */
+        public long ownerMissingA, ownerMissingB;
+        /** 重复身份组内按单侧不匹配输出的块数（不按顺序猜配，按侧）。 */
+        public long ambiguousA, ambiguousB;
+    }
 }

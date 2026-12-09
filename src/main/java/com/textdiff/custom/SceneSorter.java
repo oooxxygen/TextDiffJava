@@ -35,8 +35,11 @@ public final class SceneSorter {
     /** 行区间条件：{@code 行号,起~止}（起止分隔符 ~ 或 -）。 */
     private static final Pattern RANGE = Pattern.compile("^(\\d+),(\\d+)[~-](\\d+)$");
 
-    /** 场次块：标签（如 {@code :61:}，含冒号）+ 块内原始行 + 排序键（null = 无键）。 */
-    private record Block(String tag, List<String> lines, String key) {}
+    /** 场次块：标签（如 {@code :61:}，含冒号）+ 块内原始行 + 提取键（null = 无键）。重排与跨段 :61 核对共用。 */
+    record SceneBlock(String tag, List<String> lines, String key) {}
+
+    /** 段内场次块拆分结果：段首散行 + 场次块（原顺序）+ 结束式尾行，拼接 = 原行序列。 */
+    record SceneParts(List<String> prefix, List<SceneBlock> blocks, List<String> suffix) {}
 
     /** 编译后的排序配置：一组键提取规则，依次取值拼接为排序键。 */
     public record Spec(List<Rule> rules) {}
@@ -103,49 +106,63 @@ public final class SceneSorter {
      */
     static List<String> reorder(List<String> segLines, Spec spec, Pattern endTrailer) {
         if (spec == null) return segLines;
-        int n = segLines.size();
-        List<String> prefix = new ArrayList<>();
-        int i = 0;
-        while (i < n && !SCENE_LINE.matcher(segLines.get(i)).find()) {
-            prefix.add(segLines.get(i));
-            i++;
-        }
-        if (i == n) return segLines; // 段内无场次块，原样
+        SceneParts p = split(segLines, spec, endTrailer);
+        if (p.blocks().isEmpty()) return segLines; // 段内无场次块，原样
 
-        List<Block> blocks = new ArrayList<>();
-        List<String> suffix = new ArrayList<>();
-        String tag = null;
-        List<String> cur = null;
-        while (i < n) {
-            String line = segLines.get(i);
-            Matcher m = SCENE_LINE.matcher(line);
-            if (m.find()) {
-                if (cur != null) blocks.add(new Block(tag, cur, blockKey(cur, spec)));
-                tag = line.substring(0, m.end()); // 含冒号，如 ":61:"
-                cur = new ArrayList<>();
-                cur.add(line); // 场次行与其后续非场次行（直到下一场次行/尾行）同块
-            } else if (endTrailer != null && endTrailer.matcher(line).find()) {
-                if (cur != null) blocks.add(new Block(tag, cur, blockKey(cur, spec)));
-                cur = null;
-                for (int k = i; k < n; k++) suffix.add(segLines.get(k)); // 尾行固定在段尾
-                break;
-            } else if (cur != null) {
-                cur.add(line);
-            }
-            i++;
-        }
-        if (cur != null) blocks.add(new Block(tag, cur, blockKey(cur, spec)));
-
+        List<SceneBlock> blocks = new ArrayList<>(p.blocks());
         blocks.sort((a, b) -> {
             if (!a.tag().equals(b.tag())) return 0; // 标签不同的块不互相重排
             if (a.key() == null || b.key() == null) return 0; // 无键块保持原位（稳定排序）
             return a.key().compareTo(b.key());
         });
 
-        List<String> out = new ArrayList<>(prefix);
-        for (Block b : blocks) out.addAll(b.lines());
-        out.addAll(suffix);
+        List<String> out = new ArrayList<>(p.prefix());
+        for (SceneBlock b : blocks) out.addAll(b.lines());
+        out.addAll(p.suffix());
         return out;
+    }
+
+    /**
+     * 段内「场次块」拆分（包可见 API，供跨段 :61 流水核对复用，边界规则与重排完全同源）：
+     * 块 = {@code ^:\d{2,}:} 场次行 + 其后续非场次行，直到下一场次行 / 段结束式。
+     * 段首未进入任何块前的散行进 prefix（保持原序）；endTrailer 非空时，首个匹配段结束式的行
+     * 及其后的行进 suffix（保持原序）；无场次块时全部行进 prefix、blocks 为空。
+     * 每块 key = {@link #blockKey}（任一规则取不到 → null）。
+     */
+    static SceneParts split(List<String> lines, Spec spec, Pattern endTrailer) {
+        int n = lines.size();
+        List<String> prefix = new ArrayList<>();
+        int i = 0;
+        while (i < n && !SCENE_LINE.matcher(lines.get(i)).find()) {
+            prefix.add(lines.get(i));
+            i++;
+        }
+        if (i == n) return new SceneParts(List.copyOf(prefix), List.of(), List.of());
+
+        List<SceneBlock> blocks = new ArrayList<>();
+        List<String> suffix = new ArrayList<>();
+        String tag = null;
+        List<String> cur = null;
+        while (i < n) {
+            String line = lines.get(i);
+            Matcher m = SCENE_LINE.matcher(line);
+            if (m.find()) {
+                if (cur != null) blocks.add(new SceneBlock(tag, List.copyOf(cur), blockKey(cur, spec)));
+                tag = line.substring(0, m.end()); // 含冒号，如 ":61:"
+                cur = new ArrayList<>();
+                cur.add(line); // 场次行与其后续非场次行（直到下一场次行/尾行）同块
+            } else if (endTrailer != null && endTrailer.matcher(line).find()) {
+                if (cur != null) blocks.add(new SceneBlock(tag, List.copyOf(cur), blockKey(cur, spec)));
+                cur = null;
+                for (int k = i; k < n; k++) suffix.add(lines.get(k)); // 尾行固定在段尾
+                break;
+            } else if (cur != null) {
+                cur.add(line);
+            }
+            i++;
+        }
+        if (cur != null) blocks.add(new SceneBlock(tag, List.copyOf(cur), blockKey(cur, spec)));
+        return new SceneParts(prefix, blocks, suffix);
     }
 
     /** 块排序键：各规则依次取值拼接；任一规则取不到 → null（无键）。 */

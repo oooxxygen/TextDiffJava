@@ -4694,7 +4694,7 @@ const CustomPage = {
           <label class="field">主键提取式（正则，可选；取段内首个命中行的捕获组 1 作主键配对，免疫段序差异。留空 = 按段全文精确匹配）
             <input v-model="form.key_pattern" placeholder="如 :20:(\\S+)（MT950 报文 :20: 域作主键）" spellcheck="false" />
           </label>
-          <label class="field">场次排序（可选；段内同场次标签如 :61: 的块之间按排序键重排后再对比，其他行相对顺序不变）
+          <label class="field">场次排序（可选；段内同场次标签如 :61: 的块之间按排序键重排后再对比；同时是跨段 :61 流水核对提取流水号的键）
             <input v-model="form.scene_sort" placeholder="① 1,21~36（第1行第21~36字符）② /[0-9]{9}/（首个正则命中）；多组用 ; 分隔" spellcheck="false" />
           </label>
           <label class="field">文本路径 A（旧）
@@ -4869,7 +4869,7 @@ const CustomResultView = {
       cfg.start = s.value.start_pattern || "";
       cfg.end = s.value.end_pattern || "";
       cfg.key = s.value.key_pattern || "";
-      cfg.scene_sort = ""; // 概览未回显场次排序：编辑时填入即生效，留空 = 不排序
+      cfg.scene_sort = s.value.scene_sort || ""; // 摘要回显场次排序：重跑不改即沿用原配置
     }
     async function rerunNicknames() {
       cfgErr.value = ""; cfgBusy.value = true;
@@ -4928,8 +4928,23 @@ const CustomResultView = {
           </div>
           <div style="margin-top:10px;font-size:12px;color:var(--text-soft);">
             <div>段起始：<code>{{ s.start_pattern }}</code>；段结束：<code>{{ s.end_pattern || '（留空：到下一段起始前）' }}</code>；主键：<code>{{ s.key_pattern || '（未配置：按段全文精确匹配）' }}</code></div>
+            <div style="margin-top:4px;">场次排序：<code>{{ s.scene_sort || '（未配置）' }}</code>（同时是跨段 :61 流水号的提取键来源）</div>
             <div style="margin-top:4px;" v-if="s.head_lines_a + s.head_lines_b + s.tail_lines_a + s.tail_lines_b">
               段外残行：文件头 {{ sourceA }} {{ s.head_lines_a }} / {{ sourceB }} {{ s.head_lines_b }} 行；文件尾 {{ sourceA }} {{ s.tail_lines_a }} / {{ sourceB }} {{ s.tail_lines_b }} 行（已参与对照）
+            </div>
+          </div>
+          <div v-if="s.scene61" style="margin-top:10px;">
+            <div style="font-weight:600;font-size:13px;padding-bottom:6px;">🔀 跨段 :61 流水核对</div>
+            <div class="summary-metrics">
+              <div class="metric total"><div class="num">{{ s.scene61.blocks_a }}</div><div class="lbl">:61 块 {{ sourceA }}</div></div>
+              <div class="metric total"><div class="num">{{ s.scene61.blocks_b }}</div><div class="lbl">:61 块 {{ sourceB }}</div></div>
+              <div class="metric"><div class="num">{{ s.scene61.equal }}</div><div class="lbl">完全一致</div></div>
+              <div class="metric diff"><div class="num">{{ s.scene61.diff }}</div><div class="lbl">有差异</div></div>
+              <div class="metric only"><div class="num">{{ s.scene61.only_a }}</div><div class="lbl">仅{{ sourceA }}有</div></div>
+              <div class="metric only"><div class="num">{{ s.scene61.only_b }}</div><div class="lbl">仅{{ sourceB }}有</div></div>
+              <div class="metric" :class="{ diff: s.scene61.key_missing_a + s.scene61.key_missing_b > 0 }"><div class="num">{{ s.scene61.key_missing_a + s.scene61.key_missing_b }}</div><div class="lbl">流水号未提取</div></div>
+              <div class="metric" :class="{ diff: s.scene61.owner_missing_a + s.scene61.owner_missing_b > 0 }"><div class="num">{{ s.scene61.owner_missing_a + s.scene61.owner_missing_b }}</div><div class="lbl">归属主键未提取</div></div>
+              <div class="metric" :class="{ diff: s.scene61.ambiguous_a + s.scene61.ambiguous_b > 0 }"><div class="num">{{ s.scene61.ambiguous_a + s.scene61.ambiguous_b }}</div><div class="lbl">重复身份块</div></div>
             </div>
           </div>
           <div v-if="s.warnings && s.warnings.length" class="no-rule" style="margin-top:10px;">
@@ -4961,7 +4976,7 @@ const CustomResultView = {
                      placeholder="留空=不排序；多组用 ; 分隔" /></div>
           </div>
           <div v-if="cfgErr" class="error-box" style="margin-top:8px;">{{ cfgErr }}</div>
-          <p class="hint" style="margin:8px 0 0;">场次排序语法：①「行号,起~止」（段内第 N 行的字符区间，多组用 ; 分隔）；②「/正则/」（场次块内首个命中，取捕获组1或整命中）。仅同场次标签（如 :61:）的块之间重排，其他行相对顺序不变。</p>
+          <p class="hint" style="margin:8px 0 0;">场次排序语法：①「行号,起~止」（段内第 N 行的字符区间，多组用 ; 分隔）；②「/正则/」（场次块内首个命中，取捕获组1或整命中）。仅同场次标签（如 :61:）的块之间重排，其他行相对顺序不变。配置了主键 + 场次排序时，额外生成独立的「跨段 :61 流水核对」结果区：以（归属主键, 场次排序键提取值）为流水身份跨段配对，流水号缺失或同组重复时按单侧不匹配输出、不按顺序猜配。</p>
         </div>
       </div>
 
@@ -4971,6 +4986,15 @@ const CustomResultView = {
                   :default-open="true" :source-a="sourceA" :source-b="sourceB" :initial-total="s ? (s.only_a + s.only_b) : null" :key="'cu' + jobId + '-' + zoneNonce" />
       <ReportZone :job-id="jobId" base="custom-jobs" section="segment" zone="equal" title="段 · 完全一致" tone="equal"
                   :default-open="false" :source-a="sourceA" :source-b="sourceB" :initial-total="s ? s.equal : null" :key="'ce' + jobId + '-' + zoneNonce" />
+      <template v-if="s.scene61">
+        <ReportZone :job-id="jobId" base="custom-jobs" section="scene61" zone="diff" title="跨段 :61 流水 · 有差异（按归属主键+流水号配对）" tone="diff"
+                    :default-open="true" :source-a="sourceA" :source-b="sourceB" :initial-total="s.scene61.diff" :key="'6d' + jobId + '-' + zoneNonce" />
+        <ReportZone :job-id="jobId" base="custom-jobs" section="scene61" zone="unmatched" title="跨段 :61 流水 · 单侧不匹配（流水号缺失/重复，不按顺序猜配）" tone="unmatched"
+                    :default-open="true" :source-a="sourceA" :source-b="sourceB"
+                    :initial-total="s.scene61.only_a + s.scene61.only_b" :key="'6u' + jobId + '-' + zoneNonce" />
+        <ReportZone :job-id="jobId" base="custom-jobs" section="scene61" zone="equal" title="跨段 :61 流水 · 完全一致" tone="equal"
+                    :default-open="false" :source-a="sourceA" :source-b="sourceB" :initial-total="s.scene61.equal" :key="'6e' + jobId + '-' + zoneNonce" />
+      </template>
     </template>
   </div>
   <div v-else class="loading">加载中…</div>`,

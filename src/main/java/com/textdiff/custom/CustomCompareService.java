@@ -181,12 +181,15 @@ public final class CustomCompareService implements AutoCloseable {
             CustomSummary s = result.summary();
             writeJson(dir.resolve(SUMMARY_JSON), s);
             JobMeta meta = ResultFiles.buildMeta(job, encA, encB, null);
-            meta.totalA = s.segmentsA;
-            meta.totalB = s.segmentsB;
-            meta.equal = s.equal;
-            meta.diff = s.diff;
-            meta.onlyA = s.onlyA;
-            meta.onlyB = s.onlyB;
+            // 原段结果 + 跨段 :61 结果的合计（与 JSONL 中实际输出的 segment/scene61 记录数一致；
+            // zone counts 由 JsonlSink 统计全部两类结果）。scene61 未启用时为 null，合计退化为原段。
+            CustomSummary.Scene61 t = s.scene61;
+            meta.totalA = s.segmentsA + (t == null ? 0 : t.blocksA);
+            meta.totalB = s.segmentsB + (t == null ? 0 : t.blocksB);
+            meta.equal = s.equal + (t == null ? 0 : t.equal);
+            meta.diff = s.diff + (t == null ? 0 : t.diff);
+            meta.onlyA = s.onlyA + (t == null ? 0 : t.onlyA);
+            meta.onlyB = s.onlyB + (t == null ? 0 : t.onlyB);
             meta.zoneEqual = sink.zoneEqual;
             meta.zoneDiff = sink.zoneDiff;
             meta.zoneUnmatched = sink.zoneUnmatched;
