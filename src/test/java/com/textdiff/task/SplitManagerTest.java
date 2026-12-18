@@ -47,7 +47,7 @@ class SplitManagerTest {
                     () -> mgr.submit("t", config(List.of(
                             new SplitConfig.Rule("r", "all",
                                     List.of(new SplitConfig.Cond(1, "eq", "k1"))))), "", ""));
-            assertTrue(e.getMessage().contains("A 区文件必填"));
+            assertTrue(e.getMessage().contains("A 区输入必填"));
             // 规则为空
             assertThrows(IllegalArgumentException.class, () -> mgr.submit("t",
                     new SplitConfig("n", " | ", "auto", "|||||", List.of(), "t", 0),

@@ -3938,14 +3938,15 @@ const SplitPage = {
     </div>
 
     <div class="card">
-      <div class="card-head">📥 输入文件（A 必填，B 可选）</div>
+      <div class="card-head">📥 输入（A 必填，B 可选）</div>
       <div class="card-body" style="padding:14px 18px;">
         <label class="field"><span>A 路径</span>
-          <input v-model="inputs.a_path" placeholder="服务器文件路径" /></label>
+          <input v-model="inputs.a_path" placeholder="服务器文件或目录路径（目录=拆分全部文件）" /></label>
         <input type="file" @change="uploadTo('a', $event)" style="margin:6px 0 12px;" />
         <label class="field"><span>B 路径（可选）</span>
-          <input v-model="inputs.b_path" placeholder="服务器文件路径（可留空）" /></label>
+          <input v-model="inputs.b_path" placeholder="服务器文件或目录路径（可留空）" /></label>
         <input type="file" @change="uploadTo('b', $event)" style="margin:6px 0 12px;" />
+        <div class="hint" style="color:var(--muted);font-size:13px;">目录输入自动拆分目录下所有文件；压缩文件（.zip / .gz / .gz.日期后缀）自动解压后拆分，拆分结果按原压缩格式与命名在结果目录按组回生成。</div>
         <label class="field"><span>标签（可选，标注用途/来源）</span>
           <input v-model="label" placeholder="如：月结-按险种拆分" /></label>
         <div style="margin-top:10px;">
@@ -3970,6 +3971,7 @@ const SplitResultView = {
       try {
         const r = await api("/api/split-jobs/" + props.jobId);
         meta.value = r.meta;
+        if (meta.value && meta.value.status === "done" && !regen.value) loadRegen();
       } catch (e) {}
       if (!stopped && meta.value && !["done", "error"].includes(meta.value.status))
         timer = setTimeout(load, 1500);
@@ -3988,8 +3990,13 @@ const SplitResultView = {
     const isOpen = (side, group) => !!opened[side + ":" + group];
     const exportUrl = (fmt, bucket) => "/api/split-jobs/" + props.jobId + "/export?fmt=" + fmt
         + (bucket ? "&bucket=" + bucket : "");
+    const regen = ref(null);   // 重生成压缩文件清单 [{side, group, name, size}]
+    async function loadRegen() {
+      try { regen.value = (await api("/api/split-jobs/" + props.jobId + "/regen")).files || []; }
+      catch (e) {}
+    }
 
-    return { meta, opened, openGroup, isOpen, exportUrl, ruleText, fmtTime,
+    return { meta, opened, openGroup, isOpen, exportUrl, regen, loadRegen, ruleText, fmtTime,
              sides: ["a", "b"], back: () => emit("back") };
   },
   template: `
@@ -4019,6 +4026,21 @@ const SplitResultView = {
           <a class="btn ghost" :href="exportUrl('zip')">⬇ 导出各组文本(zip)</a>
           <a class="btn ghost" :href="exportUrl('xlsx')">⬇ 导出汇总(xlsx)</a>
         </div>
+      </div>
+    </div>
+
+    <div class="card" v-if="regen && regen.length">
+      <div class="card-head">🗜 重生成压缩文件（按原压缩格式与命名）</div>
+      <div class="card-body" style="padding:12px 18px;">
+        <div style="margin-bottom:8px;">
+          <a class="btn ghost" :href="'/api/split-jobs/' + jobId + '/regen.zip'">⬇ 打包下载全部</a>
+        </div>
+        <div class="job-row" v-for="(f, i) in regen" :key="i">
+          <span class="jid">{{ f.side.toUpperCase() }}/{{ f.group }}/{{ f.name }}</span>
+          <span class="count">{{ f.size }} 字节</span>
+          <a class="mini-btn" :href="'/api/split-jobs/' + jobId + '/regen.zip'" title="打包下载（保留目录结构）">⬇</a>
+        </div>
+        <div class="hint" style="color:var(--muted);font-size:13px;">压缩源按原压缩格式/命名逐组回生成；未命中任何记录的组不生成文件。</div>
       </div>
     </div>
 

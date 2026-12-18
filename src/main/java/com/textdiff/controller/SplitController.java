@@ -152,6 +152,79 @@ public class SplitController {
         return zipDownload(job, bucket == null || bucket.isBlank() ? "all" : bucket);
     }
 
+    /**
+     * 重生成压缩文件清单：压缩源按原压缩格式/命名回生成的各分组文件
+     * （{@code results_split/{id}/{A|B}/{组名}/{原压缩文件名}}）。
+     */
+    @GetMapping("/split-jobs/{id}/regen")
+    public Map<String, Object> regenList(@PathVariable String id) {
+        SplitJob job = require(id);
+        return Map.of("files", regenFiles(Path.of(job.resultDir())));
+    }
+
+    /** 重生成压缩文件打包下载（保留 {A|B}/{组名}/{文件名} 相对结构）。 */
+    @GetMapping("/split-jobs/{id}/regen.zip")
+    public ResponseEntity<byte[]> regenZip(@PathVariable String id) {
+        SplitJob job = require(id);
+        List<Map<String, Object>> files = regenFiles(Path.of(job.resultDir()));
+        if (files.isEmpty()) throw notFound("本作业无重生成压缩文件（输入不含压缩文件，或尚未完成拆分）");
+        Path dir = Path.of(job.resultDir());
+        try {
+            Path tmp = Files.createTempDirectory("split-regen");
+            Path zip = tmp.resolve(exportBase(job) + "_重生成压缩文件.zip");
+            try (ZipOutputStream z = new ZipOutputStream(Files.newOutputStream(zip),
+                    java.nio.charset.Charset.forName("UTF-8"))) {
+                for (Map<String, Object> f : files) {
+                    Path p = dir.resolve(sideName(f) + "/" + f.get("group") + "/" + f.get("name"));
+                    z.putNextEntry(new ZipEntry(sideName(f) + "/" + f.get("group") + "/" + f.get("name")));
+                    z.write(Files.readAllBytes(p));
+                    z.closeEntry();
+                }
+            }
+            byte[] body = Files.readAllBytes(zip);
+            deleteDir(tmp);
+            return ResponseEntity.ok()
+                    .header("Content-Disposition", "attachment; filename*=UTF-8''"
+                            + urlEncode(zip.getFileName().toString()))
+                    .contentType(MediaType.parseMediaType("application/zip"))
+                    .body(body);
+        } catch (IOException e) {
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "重生成文件打包失败");
+        }
+    }
+
+    /** 遍历 {resultDir}/{A|B}/{组名}/{文件名} 重生成产物：[{side, group, name, size}]（侧序、组序按目录名）。 */
+    private static List<Map<String, Object>> regenFiles(Path jobDir) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (String side : new String[]{"A", "B"}) {
+            Path sideDir = jobDir.resolve(side);
+            if (!Files.isDirectory(sideDir)) continue;
+            try (var groups = Files.list(sideDir)) {
+                for (Path gd : groups.toList().stream().sorted().toList()) {
+                    if (!Files.isDirectory(gd)) continue;
+                    try (var fs = Files.list(gd)) {
+                        for (Path f : fs.filter(Files::isRegularFile).sorted().toList()) {
+                            try {
+                                out.add(Map.of("side", side.toLowerCase(), "group",
+                                        gd.getFileName().toString(), "name", f.getFileName().toString(),
+                                        "size", Files.size(f)));
+                            } catch (IOException ignored) {
+                            }
+                        }
+                    } catch (IOException ignored) {
+                    }
+                }
+            } catch (IOException ignored) {
+            }
+        }
+        return out;
+    }
+
+    /** 重生成清单条目的侧别目录名（a → A）。 */
+    private static String sideName(Map<String, Object> f) {
+        return "a".equals(String.valueOf(f.get("side"))) ? "A" : "B";
+    }
+
     @DeleteMapping("/split-jobs/{id}")
     public Map<String, Object> delete(@PathVariable String id) {
         SplitJob job = require(id);
@@ -185,10 +258,14 @@ public class SplitController {
         for (String side : new String[]{"a", "b"}) {
             if (sideRec(job, side) == null) continue;
             String sideFolder = "a".equals(side) ? "A" : "B";
-            String original = originalName(job, side);
+            String input = "a".equals(side) ? job.inputs().a() : job.inputs().b();
+            boolean dirInput = input != null && Files.isDirectory(Path.of(input));
             for (String g : wanted) {
                 Path f = dir.resolve(SplitManager.sanitize(side) + "_" + SplitManager.sanitize(g) + ".txt");
                 if (Files.isRegularFile(f)) {
+                    // 目录输入的合并文件没有单一原文件名，条目名用 侧_组.txt 保留可读性
+                    String original = dirInput ? side + "_" + SplitManager.sanitize(g) + ".txt"
+                            : originalName(job, side);
                     files.put(f, sideFolder + "/" + SplitManager.sanitize(g) + "/" + original);
                 }
             }
