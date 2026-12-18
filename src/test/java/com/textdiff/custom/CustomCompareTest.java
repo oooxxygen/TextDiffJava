@@ -236,12 +236,12 @@ class CustomCompareTest {
 
         List<RowDiff> r61 = r.rows().stream().filter(x -> "scene61".equals(x.section)).toList();
         assertEquals(3, r61.size());
-        // 差异行：归属主键 · 流水号；内容仅含该 :61 块（:61 行 + 续行 + 其后的 :62F: 行，
-        // 场次行规则 ^:(\d{2,}): 不命中带字母尾的 ":62F:"，与重排同源），差异定位在 :61 行
+        // 差异行：归属主键 · 流水号；内容仅含该 :61 块（:61 行 + 续行；其后的 :62F: 是独立标签块，
+        // 不并入 61 块），差异定位在 :61 行
         RowDiff d = r61.stream().filter(x -> Status.DIFF.equals(x.status)).findFirst().orElseThrow();
         assertEquals("ACCT1 · 000009623", d.key);
-        assertEquals(List.of(":61:2608010801C224,NM9623", "/000009623/", ":62F:C260801CNY1,"), List.of(d.aCols));
-        assertEquals(List.of(":61:2608010801C224,NM0000", "/000009623/", ":62F:C260801CNY1,"), List.of(d.bCols));
+        assertEquals(List.of(":61:2608010801C224,NM9623", "/000009623/"), List.of(d.aCols));
+        assertEquals(List.of(":61:2608010801C224,NM0000", "/000009623/"), List.of(d.bCols));
         assertEquals(1, d.diffCols.length);
         assertEquals(0, d.diffCols[0]);
         // 两条一致
@@ -274,9 +274,9 @@ class CustomCompareTest {
         assertEquals("ACCT2 · 111111111", d.key);
     }
 
-    /** 同一归属重复流水号（A 两条、B 一条）：三条均单侧不匹配，不按顺序猜配。 */
+    /** 同一归属重复流水号（A 两条、B 一条）：先消去完全相同的块，余量单侧不匹配。 */
     @Test
-    void 跨段61_重复流水号_全部单侧不猜配() {
+    void 跨段61_重复流水号_先消去相同余量单侧() {
         CustomFormat f = CustomFormat.of("^\\{1:", "^-\\}", ":25:(\\S+)", "/\\/(\\d{9})\\//");
         List<String> a = List.of(
                 "{1:F01...}{4:", ":20:SM1", ":25:ACCT1", ":61:C224,X", "/111111111/", ":62F:D1,", "-}",
@@ -286,22 +286,75 @@ class CustomCompareTest {
         CustomCompareEngine.Result r = CustomCompareEngine.compare(a, b, f);
         CustomSummary.Scene61 s = r.summary().scene61;
         assertNotNull(s);
-        assertEquals(0, s.equal);
+        assertEquals(1, s.equal);
         assertEquals(0, s.diff);
-        assertEquals(2, s.onlyA);
-        assertEquals(1, s.onlyB);
+        assertEquals(1, s.onlyA);
+        assertEquals(0, s.onlyB);
         assertEquals(2, s.ambiguousA);
         assertEquals(1, s.ambiguousB);
         List<RowDiff> r61 = r.rows().stream().filter(x -> "scene61".equals(x.section)).toList();
-        assertEquals(3, r61.size());
-        assertTrue(r61.stream().anyMatch(x -> Status.UNMATCHED_A.equals(x.status)
-                && "ACCT1 · 111111111 · A#1".equals(x.key)));
+        assertEquals(2, r61.size());
+        assertTrue(r61.stream().anyMatch(x -> Status.EQUAL.equals(x.status)
+                && "ACCT1 · 111111111 · A#1/B#1".equals(x.key)));
         assertTrue(r61.stream().anyMatch(x -> Status.UNMATCHED_A.equals(x.status)
                 && "ACCT1 · 111111111 · A#2".equals(x.key)));
-        assertTrue(r61.stream().anyMatch(x -> Status.UNMATCHED_B.equals(x.status)
-                && "ACCT1 · 111111111 · B#1".equals(x.key)));
         // 歧义/缺失告警可见
         assertTrue(r.summary().warnings.stream().anyMatch(w -> w.contains("重复流水号身份")));
+    }
+
+    /** 同一归属重复流水号且两侧顺序互换、内容各有一处不同：余量按差异行数最少配对（不按出现顺序硬配）。 */
+    @Test
+    void 跨段61_重复流水号换序_余量按差异最少配对() {
+        CustomFormat f = CustomFormat.of("^\\{1:", "^-\\}", ":25:(\\S+)", "/\\/(\\d{9})\\//");
+        List<String> a = List.of(
+                "{1:F01...}{4:", ":20:SM1", ":25:ACCT1", ":61:C224,X1", "/111111111/", "NARRATIVE-X", ":62F:D1,", "-}",
+                "{1:F01...}{4:", ":20:SM2", ":25:ACCT1", ":61:C224,Y1", "/111111111/", "NARRATIVE-Y", ":62F:D1,", "-}");
+        List<String> b = List.of(
+                "{1:F01...}{4:", ":20:SM9", ":25:ACCT1", ":61:C224,Y2", "/111111111/", "NARRATIVE-Y", ":62F:D1,", "-}",
+                "{1:F01...}{4:", ":20:SM8", ":25:ACCT1", ":61:C224,X2", "/111111111/", "NARRATIVE-X", ":62F:D1,", "-}");
+        CustomCompareEngine.Result r = CustomCompareEngine.compare(a, b, f);
+        CustomSummary.Scene61 s = r.summary().scene61;
+        assertNotNull(s);
+        assertEquals(0, s.equal);
+        assertEquals(2, s.diff);
+        assertEquals(0, s.onlyA);
+        assertEquals(0, s.onlyB);
+        List<RowDiff> r61 = r.rows().stream().filter(x -> "scene61".equals(x.section)).toList();
+        assertEquals(2, r61.size());
+        // A#1（X1）配 B#2（X2）、A#2（Y1）配 B#1（Y2）：各自仅 :61 行 1 处不同
+        RowDiff d1 = r61.stream().filter(x -> "ACCT1 · 111111111 · A#1/B#2".equals(x.key)).findFirst().orElseThrow();
+        assertEquals(List.of(":61:C224,X1", "/111111111/", "NARRATIVE-X"), List.of(d1.aCols));
+        assertEquals(List.of(":61:C224,X2", "/111111111/", "NARRATIVE-X"), List.of(d1.bCols));
+        assertEquals(1, d1.diffCols.length);
+        assertEquals(0, d1.diffCols[0]);
+        RowDiff d2 = r61.stream().filter(x -> "ACCT1 · 111111111 · A#2/B#1".equals(x.key)).findFirst().orElseThrow();
+        assertEquals(List.of(":61:C224,Y1", "/111111111/", "NARRATIVE-Y"), List.of(d2.aCols));
+        assertEquals(List.of(":61:C224,Y2", "/111111111/", "NARRATIVE-Y"), List.of(d2.bCols));
+    }
+
+    /** :62F: 不并入 :61 块：块内容仅 :61 行 + 续行；两侧 :62F: 不同只落在原段层。 */
+    @Test
+    void 跨段61_62F不并入61块() {
+        CustomFormat f = CustomFormat.of("^\\{1:", "^-\\}", ":25:(\\S+)", "/\\/(\\d{9})\\//");
+        List<String> a = List.of(
+                "{1:F01...}{4:", ":20:SM1", ":25:ACCT1", ":28C:00359/1", ":60F:D260702CNY1,",
+                ":61:2608010801C224,NM1", "/000009434/", ":62F:C260801CNY1,", "-}");
+        List<String> b = List.of(
+                "{1:F01...}{4:", ":20:SM1", ":25:ACCT1", ":28C:00359/1", ":60F:D260702CNY1,",
+                ":61:2608010801C224,NM1", "/000009434/", ":62F:C260801CNY999,", "-}");
+        CustomCompareEngine.Result r = CustomCompareEngine.compare(a, b, f);
+        CustomSummary.Scene61 s = r.summary().scene61;
+        assertNotNull(s);
+        assertEquals(1, s.blocksA);
+        assertEquals(1, s.blocksB);
+        assertEquals(1, s.equal);
+        RowDiff e = r.rows().stream().filter(x -> "scene61".equals(x.section)).findFirst().orElseThrow();
+        assertEquals("ACCT1 · 000009434", e.key);
+        assertEquals(List.of(":61:2608010801C224,NM1", "/000009434/"), List.of(e.aCols));
+        assertTrue(r.rows().stream().filter(x -> "scene61".equals(x.section))
+                .noneMatch(x -> List.of(x.aCols).stream().anyMatch(l -> l.startsWith(":62"))));
+        // 原段层仍整段差异（:62F: 行不同）
+        assertEquals(1, r.summary().diff);
     }
 
     /** 场次排序键未命中 → 流水号未提取；归属主键未命中 → 归属缺失：均单侧输出并告警。 */

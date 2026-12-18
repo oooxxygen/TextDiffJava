@@ -287,19 +287,26 @@ class SceneSorterTest {
     }
 
     @Test
-    void split_字母尾标签不另起块_随前块() {
-        // 场次行规则 ^:(\d{2,}): 不命中 ":62F:"（数字后带字母）→ 该行并入前一个 :61 块，与重排行为同源
+    void split_字母尾标签另起块_不并入前块() {
+        // ":62F:" 是标签行（数字后带字母选项）→ 结束当前 :61 块并自成一块，不并入 61 块
         List<String> seg = List.of(
                 ":61:20250101A,",
                 "/000012642/",
                 ":62F:D260801CNY1,",
                 "-}");
         SceneSorter.SceneParts p = SceneSorter.split(seg, SceneSorter.compile("/[0-9]{9}/"), END);
-        assertEquals(1, p.blocks().size());
+        assertEquals(2, p.blocks().size());
         assertEquals(":61:", p.blocks().get(0).tag());
-        assertEquals(List.of(":61:20250101A,", "/000012642/", ":62F:D260801CNY1,"), p.blocks().get(0).lines());
+        assertEquals(List.of(":61:20250101A,", "/000012642/"), p.blocks().get(0).lines());
         assertEquals("000012642", p.blocks().get(0).key());
+        assertEquals(":62F:", p.blocks().get(1).tag());
+        assertEquals(List.of(":62F:D260801CNY1,"), p.blocks().get(1).lines());
         assertEquals(List.of("-}"), p.suffix());
+        // 拼回 = 原序列
+        List<String> rejoined = new java.util.ArrayList<>(p.prefix());
+        p.blocks().forEach(b -> rejoined.addAll(b.lines()));
+        rejoined.addAll(p.suffix());
+        assertEquals(seg, rejoined);
     }
 
     @Test
@@ -325,5 +332,43 @@ class SceneSorterTest {
         assertEquals(1, p.blocks().size());
         assertEquals(List.of(":61:20250101A,", "/000012642/", "FREE"), p.blocks().get(0).lines());
         assertTrue(p.suffix().isEmpty());
+    }
+
+    @Test
+    void 头尾标签块不参与重排_61块按键重排_块数超归并阈值() {
+        // :20: :25: :28C: :60F: :62F: 各一个块（相对顺序不变），40 个 :61: 块（> 32，走 TimSort 归并路径）：
+        // 仅 :61: 块之间按键升序重排；跨标签不比较（否则比较器破坏传递性，TimSort 可能抛 IllegalArgumentException）
+        List<String> head = List.of("{4:", ":20:REF001", ":25:ACCT1", ":28C:00359/1", ":60F:D260702CNY1,");
+        List<String> tail = List.of(":62F:D260801CNY1,", "-}");
+        List<String> seg = new java.util.ArrayList<>(head);
+        List<String> sorted = new java.util.ArrayList<>(head);
+        for (int i = 40; i >= 1; i--) { // 倒序写入 → 重排后应为升序
+            seg.add(String.format(":61:20250101A%02d,", i));
+            seg.add(String.format("/0000%05d/", i));
+        }
+        for (int i = 1; i <= 40; i++) {
+            sorted.add(String.format(":61:20250101A%02d,", i));
+            sorted.add(String.format("/0000%05d/", i));
+        }
+        seg.addAll(tail);
+        sorted.addAll(tail);
+        assertEquals(sorted, reorder(seg, "/[0-9]{9}/"));
+        // 已按键序的输入重排后不变
+        assertEquals(sorted, reorder(sorted, "/[0-9]{9}/"));
+    }
+
+    @Test
+    void 无键块固定原位_有键块在其余空位重排() {
+        List<String> seg = List.of(
+                ":61:20250101A,",
+                "/000099999/",
+                ":61:ZZZZZ,", // 无键（/[0-9]{9}/ 不命中），固定在第 2 位
+                ":61:20241231B,",
+                "/000012642/");
+        List<String> out = SceneSorter.reorder(seg, "/[0-9]{9}/");
+        assertEquals(List.of(
+                ":61:20241231B,", "/000012642/",
+                ":61:ZZZZZ,",
+                ":61:20250101A,", "/000099999/"), out);
     }
 }

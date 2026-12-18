@@ -1,6 +1,7 @@
 package com.textdiff.custom;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -10,28 +11,31 @@ import java.util.regex.PatternSyntaxException;
  * 段内「场次块」重排：同一批次 A/B 两侧段内多个场次（如 MT950 的 {@code :61:} 块）
  * 先后顺序可能不同，先按排序键重排再对比，使等值场次可匹配。
  *
- * <p>场次块 = {@code ^:\d{2,}:} 开头的行（场次行，标签含冒号如 {@code :61:}）+
- * 其后续非场次行，直到下一场次行 / 段尾。段首未进入任何块前的散行（如 MT950 的
- * {@code {4:}、:20: 头行）与匹配段结束式的尾行（如 {@code -}}）固定在原端部不参与重排；
- * 若调用方未提供段结束式（两参 {@link #reorder(List, String)}），尾部散行随最后一块。
- * 排序为稳定排序：比较器仅当两块标签相同且两块都取到键时按键比较，其余情况视为相等，
- * 保持原相对顺序。
+ * <p>标签行 = {@code ^:\d{2,}[A-Z]?:}（SWIFT 场次标签：纯数字如 {@code :61:}、{@code :20:}，
+ * 或数字后带字母选项如 {@code :62F:}、{@code :28C:}、{@code :60F:}）。
+ * 场次块 = 标签行 + 其后续非标签行（续行），直到下一标签行 / 段尾——任意标签行都结束当前块，
+ * 故 {@code :62F:} 等结余场次自成一块，不会并入前一个 {@code :61:} 块。
+ * 段首未进入任何块前的散行（如 MT950 的 {@code {4:} 行）与匹配段结束式的尾行（如 {@code -}}）
+ * 固定在原端部不参与重排；若调用方未提供段结束式（两参 {@link #reorder(List, String)}），尾部散行随最后一块。
+ *
+ * <p>重排只在「标签相同的连续块」之间进行（如各 {@code :61:} 块之间），其他标签的块相对顺序不变；
+ * 同一标签段内：无键块固定在原位，有键块在无键块之间的空位上按键升序稳定重排。
  *
  * <p>排序配置（sceneSort）语法，多组条件用 {@code ;} 分隔，各组键依次拼接比较：
  * <ul>
- *   <li>行区间：{@code 行号,起~止}（如 {@code 1,21~36}）——取块内相对行（1-based）
- *       的第 起~止 字符（1-based 闭区间，越界截到行尾，整行越界 = 无键）；
- *       起止分隔符 {@code ~} 与 {@code -} 均可；行号、起、止均 ≥1 且 起≤止。</li>
- *   <li>正则：{@code /正则/}（整串以 {@code /} 包裹，如 {@code /[0-9]{9}/}）——在块内各行
- *       顺序查找，首个命中取捕获组 1（无捕获组取整体命中）；未命中 = 无键。</li>
+ * <li>行区间：{@code 行号,起~止}（如 {@code 1,21~36}）——取块内相对行（1-based）
+ *     的第 起~止 字符（1-based 闭区间，越界截到行尾，整行越界 = 无键）；
+ *     起止分隔符 {@code ~} 与 {@code -} 均可；行号、起、止均 ≥1 且 起≤止。</li>
+ * <li>正则：{@code /正则/}（整串以 {@code /} 包裹，如 {@code /[0-9]{9}/}）——在块内各行
+ *     顺序查找，首个命中取捕获组 1（无捕获组取整体命中）；未命中 = 无键。</li>
  * </ul>
- * 任一组条件取不到值 → 该块无键（不参与按键重排，保持原位）。
+ * 任一组条件取不到值 → 该块无键（不参与按键重排，固定原位）。
  */
 public final class SceneSorter {
     private SceneSorter() {}
 
-    /** 场次行：{@code :NN:} 开头（NN 至少两位数字）。 */
-    private static final Pattern SCENE_LINE = Pattern.compile("^:(\\d{2,}):");
+    /** 标签行：{@code :NN:} / {@code :NNN:} / {@code :NNa:}（如 {@code :61:}、{@code :62F:}、{@code :28C:}）。 */
+    private static final Pattern SCENE_LINE = Pattern.compile("^:(\\d{2,}[A-Z]?):");
     /** 行区间条件：{@code 行号,起~止}（起止分隔符 ~ 或 -）。 */
     private static final Pattern RANGE = Pattern.compile("^(\\d+),(\\d+)[~-](\\d+)$");
 
@@ -103,6 +107,7 @@ public final class SceneSorter {
     /**
      * 段内场次块重排（已编译配置）；无场次块原样返回。
      * endTrailer 非空时：首个匹配段结束式的行及其后的行固定在段尾，不归入场次块。
+     * 仅「标签相同的连续块」之间重排（{@link #sortRun}），其他标签的块相对顺序不变。
      */
     static List<String> reorder(List<String> segLines, Spec spec, Pattern endTrailer) {
         if (spec == null) return segLines;
@@ -110,11 +115,13 @@ public final class SceneSorter {
         if (p.blocks().isEmpty()) return segLines; // 段内无场次块，原样
 
         List<SceneBlock> blocks = new ArrayList<>(p.blocks());
-        blocks.sort((a, b) -> {
-            if (!a.tag().equals(b.tag())) return 0; // 标签不同的块不互相重排
-            if (a.key() == null || b.key() == null) return 0; // 无键块保持原位（稳定排序）
-            return a.key().compareTo(b.key());
-        });
+        int i = 0;
+        while (i < blocks.size()) {
+            int j = i + 1;
+            while (j < blocks.size() && blocks.get(j).tag().equals(blocks.get(i).tag())) j++;
+            sortRun(blocks, i, j);
+            i = j;
+        }
 
         List<String> out = new ArrayList<>(p.prefix());
         for (SceneBlock b : blocks) out.addAll(b.lines());
@@ -123,10 +130,28 @@ public final class SceneSorter {
     }
 
     /**
+     * 同一标签的连续块 [from, to)：无键块固定在原位，有键块在无键块之间的空位上按键升序稳定重排。
+     * 不跨标签比较（避免「不同标签视为相等」的比较器破坏传递性——块数 ≥32 时 TimSort 会抛
+     * {@code Comparison method violates its general contract}）。
+     */
+    private static void sortRun(List<SceneBlock> blocks, int from, int to) {
+        List<SceneBlock> keyed = new ArrayList<>();
+        for (int k = from; k < to; k++) {
+            if (blocks.get(k).key() != null) keyed.add(blocks.get(k));
+        }
+        if (keyed.size() < 2) return;
+        keyed.sort(Comparator.comparing(SceneBlock::key));
+        int t = 0;
+        for (int k = from; k < to; k++) {
+            if (blocks.get(k).key() != null) blocks.set(k, keyed.get(t++));
+        }
+    }
+
+    /**
      * 段内「场次块」拆分（包可见 API，供跨段 :61 流水核对复用，边界规则与重排完全同源）：
-     * 块 = {@code ^:\d{2,}:} 场次行 + 其后续非场次行，直到下一场次行 / 段结束式。
-     * 段首未进入任何块前的散行进 prefix（保持原序）；endTrailer 非空时，首个匹配段结束式的行
-     * 及其后的行进 suffix（保持原序）；无场次块时全部行进 prefix、blocks 为空。
+     * 块 = 标签行（{@code ^:\d{2,}[A-Z]?:}，含带字母选项的标签如 {@code :62F:}）+ 其后续非标签行，
+     * 直到下一标签行 / 段结束式。段首未进入任何块前的散行进 prefix（保持原序）；endTrailer 非空时，
+     * 首个匹配段结束式的行及其后的行进 suffix（保持原序）；无场次块时全部行进 prefix、blocks 为空。
      * 每块 key = {@link #blockKey}（任一规则取不到 → null）。
      */
     static SceneParts split(List<String> lines, Spec spec, Pattern endTrailer) {

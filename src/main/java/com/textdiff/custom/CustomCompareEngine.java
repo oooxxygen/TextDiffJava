@@ -129,7 +129,7 @@ public final class CustomCompareEngine {
             }
             if (t.ambiguousA + t.ambiguousB > 0) {
                 extraWarnings.add("跨段 :61 核对存在重复流水号身份（A 侧 " + t.ambiguousA + " 块、B 侧 "
-                        + t.ambiguousB + " 块），均按单侧不匹配输出，不按顺序猜配");
+                        + t.ambiguousB + " 块）：先消去完全相同的块，余量按差异行数最少优先配对，无法配对的记单侧不匹配");
             }
         } else if (has61(pa) || has61(pb)) {
             List<String> missing = new ArrayList<>();
@@ -239,7 +239,7 @@ public final class CustomCompareEngine {
      * <ul>
      *   <li>两侧各恰一次 → 配对（整块行相等 = equal，否则 diff，diffLines 定位块内差异行）；</li>
      *   <li>仅一侧恰一次 → 单侧不匹配；</li>
-     *   <li>任一侧出现超过一次 → 双方所有块均单侧不匹配（不按顺序猜配），结果键附 A#N/B#N；</li>
+     *   <li>重复身份（任一侧出现多次）→ 见 {@link #emitGroup}：先消去完全相同的块，余量按差异最少优先配对；</li>
      *   <li>流水号或归属主键未提取的块不跨侧配对，单侧输出并在键中标明。</li>
      * </ul>
      * 输出顺序：A 侧首次出现顺序在前，随后 B 侧未输出身份，结果稳定。
@@ -270,47 +270,7 @@ public final class CustomCompareEngine {
             }
             String id = id(e);
             if (!emitted.add(id)) continue;
-            List<T61> da = ga.get(id);
-            List<T61> db = gb.getOrDefault(id, List.of());
-            int ca = da.size(), cb = db.size();
-            if (ca == 1 && cb == 1) {
-                T61 x = da.get(0), y = db.get(0);
-                String k = rowKey(e.owner(), e.flow());
-                if (x.lines().equals(y.lines())) {
-                    rows.add(RowDiff.equal(k, SECTION61, toArray(x.lines())));
-                    st.equal++;
-                } else {
-                    rows.add(RowDiff.diff(k, SECTION61, toArray(x.lines()), toArray(y.lines()),
-                            diffLines(x.lines(), y.lines())));
-                    st.diff++;
-                }
-            } else if (ca + cb == 1) {
-                // 仅一侧恰一次：单侧不匹配（键 = 身份本身，唯一无需序号）
-                T61 solo = ca == 1 ? da.get(0) : db.get(0);
-                if (ca == 1) {
-                    rows.add(RowDiff.onlyA(rowKey(e.owner(), e.flow()), SECTION61, toArray(solo.lines())));
-                    st.onlyA++;
-                } else {
-                    rows.add(RowDiff.onlyB(rowKey(e.owner(), e.flow()), SECTION61, toArray(solo.lines())));
-                    st.onlyB++;
-                }
-            } else {
-                // 重复身份：双方所有块单侧输出 + A#N/B#N 序号，不按顺序猜配
-                for (int i = 0; i < ca; i++) {
-                    T61 x = da.get(i);
-                    rows.add(RowDiff.onlyA(rowKey(e.owner(), e.flow()) + " · A#" + (i + 1),
-                            SECTION61, toArray(x.lines())));
-                    st.onlyA++;
-                    st.ambiguousA++;
-                }
-                for (int i = 0; i < cb; i++) {
-                    T61 y = db.get(i);
-                    rows.add(RowDiff.onlyB(rowKey(e.owner(), e.flow()) + " · B#" + (i + 1),
-                            SECTION61, toArray(y.lines())));
-                    st.onlyB++;
-                    st.ambiguousB++;
-                }
-            }
+            emitGroup(ga.get(id), gb.getOrDefault(id, List.of()), rows, st);
         }
         // B 侧扫一遍：补 B 侧独有身份与未提取键块
         for (T61 e : eb) {
@@ -319,23 +279,145 @@ public final class CustomCompareEngine {
                 continue;
             }
             String id = id(e);
-            if (emitted.contains(id)) continue;
-            emitted.add(id);
-            List<T61> db = gb.get(id);
-            int cb = db.size();
-            if (cb == 1) {
-                rows.add(RowDiff.onlyB(rowKey(e.owner(), e.flow()), SECTION61, toArray(db.get(0).lines())));
-                st.onlyB++;
+            if (!emitted.add(id)) continue;
+            emitGroup(List.of(), gb.get(id), rows, st);
+        }
+        return new Scene61Result(rows, st);
+    }
+
+    /**
+     * 输出一组同身份（归属主键 + 流水号）的结果行；da / db 为该身份在 A / B 侧的块
+     * （各自保持出现顺序，可为空）。
+     * <ul>
+     *   <li>两侧各恰一次 → 配对：整块行相等 = equal，否则 diff（diffLines 定位块内差异行）；</li>
+     *   <li>仅一侧恰一次 → 单侧不匹配（键 = 身份本身，唯一无需序号）；</li>
+     *   <li>重复身份（任一侧多块）→ ① 块全文精确多重集消去（equal）；② 余量按差异行数最少优先配对
+     *       （并列取出现顺序；候选规模超阈值时按出现顺序配对），配对即 diff；③ 仍余下的记单侧不匹配。
+     *       重复身份的结果键附 A#i / B#j / A#i/B#j 序号（i、j = 该身份在各自侧的出现序号），保证唯一。</li>
+     * </ul>
+     */
+    private static void emitGroup(List<T61> da, List<T61> db, List<RowDiff> rows, CustomSummary.Scene61 st) {
+        int ca = da.size(), cb = db.size();
+        String base = rowKey(ca > 0 ? da.get(0) : db.get(0));
+        if (ca == 1 && cb == 1) {
+            T61 x = da.get(0), y = db.get(0);
+            if (x.lines().equals(y.lines())) {
+                rows.add(RowDiff.equal(base, SECTION61, toArray(x.lines())));
+                st.equal++;
             } else {
-                for (int i = 0; i < cb; i++) {
-                    rows.add(RowDiff.onlyB(rowKey(e.owner(), e.flow()) + " · B#" + (i + 1),
-                            SECTION61, toArray(db.get(i).lines())));
-                    st.onlyB++;
-                    st.ambiguousB++;
+                rows.add(RowDiff.diff(base, SECTION61, toArray(x.lines()), toArray(y.lines()),
+                        diffLines(x.lines(), y.lines())));
+                st.diff++;
+            }
+            return;
+        }
+        if (ca + cb == 1) {
+            if (ca == 1) {
+                rows.add(RowDiff.onlyA(base, SECTION61, toArray(da.get(0).lines())));
+                st.onlyA++;
+            } else {
+                rows.add(RowDiff.onlyB(base, SECTION61, toArray(db.get(0).lines())));
+                st.onlyB++;
+            }
+            return;
+        }
+
+        // 重复身份：结果按 A 侧出现顺序输出（A 侧每块至多一行），其后接 B 侧余量
+        st.ambiguousA += ca;
+        st.ambiguousB += cb;
+        boolean[] usedA = new boolean[ca], usedB = new boolean[cb];
+        RowDiff[] rowOfA = new RowDiff[ca];
+        // ① 块全文精确多重集消去
+        for (int i = 0; i < ca; i++) {
+            for (int j = 0; j < cb; j++) {
+                if (!usedB[j] && da.get(i).lines().equals(db.get(j).lines())) {
+                    usedA[i] = usedB[j] = true;
+                    rowOfA[i] = RowDiff.equal(dupKey(base, i, j), SECTION61, toArray(da.get(i).lines()));
+                    st.equal++;
+                    break;
                 }
             }
         }
-        return new Scene61Result(rows, st);
+        // ② 余量配对（配对块必不相同 → diff）
+        int[] pairOfA = pairRemaining(da, db, usedA, usedB);
+        for (int i = 0; i < ca; i++) {
+            int j = pairOfA[i];
+            if (j < 0) continue;
+            T61 x = da.get(i), y = db.get(j);
+            rowOfA[i] = RowDiff.diff(dupKey(base, i, j), SECTION61, toArray(x.lines()), toArray(y.lines()),
+                    diffLines(x.lines(), y.lines()));
+            st.diff++;
+        }
+        // ③ 仍余下的记单侧
+        for (int i = 0; i < ca; i++) {
+            if (usedA[i]) continue;
+            rowOfA[i] = RowDiff.onlyA(base + " · A#" + (i + 1), SECTION61, toArray(da.get(i).lines()));
+            st.onlyA++;
+        }
+        for (RowDiff r : rowOfA) {
+            if (r != null) rows.add(r);
+        }
+        for (int j = 0; j < cb; j++) {
+            if (usedB[j]) continue;
+            rows.add(RowDiff.onlyB(base + " · B#" + (j + 1), SECTION61, toArray(db.get(j).lines())));
+            st.onlyB++;
+        }
+    }
+
+    /** 余量配对的候选边上限；超出退化为按出现顺序配对（避免粗粒度流水号下的平方级开销）。 */
+    private static final int PAIR_EDGE_CAP = 40_000;
+
+    /**
+     * 余量配对：差异行数最少优先（并列取出现顺序），返回 A 侧每块配到的 B 侧序号（-1 = 未配对）；
+     * 已配对的块在 usedA / usedB 中置位（调用方据此输出剩余单侧）。
+     */
+    private static int[] pairRemaining(List<T61> da, List<T61> db, boolean[] usedA, boolean[] usedB) {
+        int ca = da.size(), cb = db.size();
+        int[] pair = new int[ca];
+        java.util.Arrays.fill(pair, -1);
+        List<Integer> ra = new ArrayList<>(), rb = new ArrayList<>();
+        for (int i = 0; i < ca; i++) if (!usedA[i]) ra.add(i);
+        for (int j = 0; j < cb; j++) if (!usedB[j]) rb.add(j);
+        if ((long) ra.size() * rb.size() > PAIR_EDGE_CAP) {
+            int m = Math.min(ra.size(), rb.size());
+            for (int k = 0; k < m; k++) {
+                pair[ra.get(k)] = rb.get(k);
+                usedA[ra.get(k)] = true;
+                usedB[rb.get(k)] = true;
+            }
+            return pair;
+        }
+        List<int[]> edges = new ArrayList<>(ra.size() * rb.size()); // {差异行数, A 序, B 序}
+        for (int i : ra) {
+            for (int j : rb) {
+                edges.add(new int[]{diffCount(da.get(i).lines(), db.get(j).lines()), i, j});
+            }
+        }
+        edges.sort((p, q) -> p[0] != q[0] ? Integer.compare(p[0], q[0])
+                : p[1] != q[1] ? Integer.compare(p[1], q[1]) : Integer.compare(p[2], q[2]));
+        for (int[] e : edges) {
+            if (pair[e[1]] >= 0 || usedB[e[2]]) continue;
+            pair[e[1]] = e[2];
+            usedA[e[1]] = true;
+            usedB[e[2]] = true;
+        }
+        return pair;
+    }
+
+    /** 块内差异行数（行数不同的尾部计差异；仅计数，不分配）。 */
+    private static int diffCount(List<String> la, List<String> lb) {
+        int n = Math.max(la.size(), lb.size()), c = 0;
+        for (int k = 0; k < n; k++) {
+            String va = k < la.size() ? la.get(k) : null;
+            String vb = k < lb.size() ? lb.get(k) : null;
+            if (va == null || vb == null || !va.equals(vb)) c++;
+        }
+        return c;
+    }
+
+    /** 重复身份组的配对键：身份 + A#i/B#j（i、j 为 1-based 出现序号）。 */
+    private static String dupKey(String base, int i, int j) {
+        return base + " · A#" + (i + 1) + "/B#" + (j + 1);
     }
 
     /**
@@ -382,7 +464,7 @@ public final class CustomCompareEngine {
     }
 
     /** 结果键：归属主键 · 流水号（精确原字符串）。 */
-    private static String rowKey(String owner, String flow) {
-        return owner + " · " + flow;
+    private static String rowKey(T61 e) {
+        return e.owner() + " · " + e.flow();
     }
 }

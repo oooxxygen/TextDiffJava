@@ -5162,7 +5162,7 @@ const CustomResultView = {
                      placeholder="留空=不排序；多组用 ; 分隔" /></div>
           </div>
           <div v-if="cfgErr" class="error-box" style="margin-top:8px;">{{ cfgErr }}</div>
-          <p class="hint" style="margin:8px 0 0;">场次排序语法：①「行号,起~止」（段内第 N 行的字符区间，多组用 ; 分隔）；②「/正则/」（场次块内首个命中，取捕获组1或整命中）。仅同场次标签（如 :61:）的块之间重排，其他行相对顺序不变。配置了主键 + 场次排序时，额外生成独立的「跨段 :61 流水核对」结果区：以（归属主键, 场次排序键提取值）为流水身份跨段配对，流水号缺失或同组重复时按单侧不匹配输出、不按顺序猜配。</p>
+          <p class="hint" style="margin:8px 0 0;">场次排序语法：①「行号,起~止」（段内第 N 行的字符区间，多组用 ; 分隔）；②「/正则/」（场次块内首个命中，取捕获组1或整命中）。标签行（:61:、:62F:、:28C: 等）各自成块，块 = 标签行 + 其后续非标签行（续行）；仅同标签的连续块（如各 :61: 块）之间重排，其他块相对顺序不变。配置了主键 + 场次排序时，额外生成独立的「跨段 :61 流水核对」结果区：以（归属主键, 场次排序键提取值）为流水身份跨段配对；流水号/归属缺失的块单侧输出，同组重复时先消去完全相同的块、余量按差异行数最少优先配对，仍余下的记单侧不匹配。</p>
         </div>
       </div>
 
@@ -5175,7 +5175,7 @@ const CustomResultView = {
       <template v-if="s.scene61">
         <ReportZone :job-id="jobId" base="custom-jobs" section="scene61" zone="diff" title="跨段 :61 流水 · 有差异（按归属主键+流水号配对）" tone="diff"
                     :default-open="true" :source-a="sourceA" :source-b="sourceB" :initial-total="s.scene61.diff" :key="'6d' + jobId + '-' + zoneNonce" />
-        <ReportZone :job-id="jobId" base="custom-jobs" section="scene61" zone="unmatched" title="跨段 :61 流水 · 单侧不匹配（流水号缺失/重复，不按顺序猜配）" tone="unmatched"
+        <ReportZone :job-id="jobId" base="custom-jobs" section="scene61" zone="unmatched" title="跨段 :61 流水 · 单侧不匹配（流水号/归属缺失，或重复身份余量）" tone="unmatched"
                     :default-open="true" :source-a="sourceA" :source-b="sourceB"
                     :initial-total="s.scene61.only_a + s.scene61.only_b" :key="'6u' + jobId + '-' + zoneNonce" />
         <ReportZone :job-id="jobId" base="custom-jobs" section="scene61" zone="equal" title="跨段 :61 流水 · 完全一致" tone="equal"
