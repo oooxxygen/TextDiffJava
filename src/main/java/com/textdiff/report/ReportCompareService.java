@@ -333,6 +333,37 @@ public final class ReportCompareService implements AutoCloseable {
         return new ReportSides(a, b);
     }
 
+    /**
+     * 还原视图：按段重建两侧报表原貌（报表头块 + 段内全部记录[格式化文本记录，折行已消除] + 报表尾块），
+     * A/B 两侧分列。数据取自当前源文件重新解析（与 run 同一分支决策），记录保持原报表顺序。
+     */
+    public ReportRestore.View restoreView(JobRecord job) throws IOException {
+        Path fa = Path.of(job.fileA);
+        Path fb = Path.of(job.fileB);
+        if (!Files.isRegularFile(fa) || !Files.isRegularFile(fb)) {
+            throw new IllegalStateException("源文件已不存在，无法还原："
+                    + (Files.isRegularFile(fa) ? job.fileB : job.fileA));
+        }
+        List<String> la = readLines(fa, Encoding.resolveEncoding(fa, "auto", "|"));
+        List<String> lb = readLines(fb, Encoding.resolveEncoding(fb, "auto", "|"));
+        ParsedPair p = parseReports(job, la, lb);
+        // 与 run 同一配置重算业务行对比结果，仅取差异标记（还原内容仍以解析结果为准）
+        CompareConfig cfg = jobConfig(job);
+        ReportComparator.Result cmp = ReportComparator.compare(p.pa(), p.pb(), p.fieldNames(),
+                cfg == null ? List.of() : cfg.keyColumns,
+                cfg == null ? java.util.Set.of() : cfg.skipSet());
+        return ReportRestore.build(p.pa(), p.pb(), cmp.dataRows());
+    }
+
+    /** 本次对比的主键/跳过栏位（configLine 解析失败按缺省整行对比）。 */
+    private static CompareConfig jobConfig(JobRecord job) {
+        try {
+            return Rules.parseLegacy(job.configLine, "|", "|||||");
+        } catch (RuntimeException e) {
+            return null; // 旧作业 configLine 为 昵称:文件名，解析失败按缺省整行对比
+        }
+    }
+
     /** 单作业摘要（summary 端点返回体）。config = 本次对比配置（与普通对比同构）；conf = 当前 conf 规则状态。 */
     public Map<String, Object> summaryView(String jobId) {
         JobRecord job = store.getJob(jobId);

@@ -5,6 +5,7 @@ import com.textdiff.engine.RowDiff;
 import com.textdiff.export.ReportDetailExcel;
 import com.textdiff.export.ReportDiffCsv;
 import com.textdiff.report.ReportCompareService;
+import com.textdiff.report.ReportRestore;
 import com.textdiff.report.ReportSummary;
 import com.textdiff.store.JobRecord;
 import com.textdiff.store.JobStore;
@@ -145,6 +146,19 @@ public class ReportCompareController {
         }
         ResultFiles.Page page = ResultFiles.readPage(file, zone, offset, limit, filter);
         return Map.of("rows", ApiViews.rowViews(page.rows()), "total", page.total());
+    }
+
+    /**
+     * 还原视图：按段返回 报表头 / 格式化记录（折行已消除，一条一行）/ 报表尾，A/B 两侧分列供联动对照。
+     * 源文件缺失或模板缺失时 400（detail 带原因）。
+     */
+    @GetMapping("/report-jobs/{id}/restore")
+    public ReportRestore.View restore(@PathVariable String id) {
+        try {
+            return service.restoreView(require(id));
+        } catch (IOException e) {
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "还原失败：" + e.getMessage());
+        }
     }
 
     /** 单报表差异 CSV：仅单侧不匹配 + 行部分匹配（部分匹配一条差异栏位一行）。 */

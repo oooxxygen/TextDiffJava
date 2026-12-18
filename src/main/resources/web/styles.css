@@ -26,6 +26,7 @@
   --char-del: #ffc1c0;
   --char-ins: #aceebb;
   --char-rep: #ffe0a3;
+  --char-diff-deep: #b42318;   /* 还原视图：两侧差异字符统一深红衬底 */
 
   --radius: 10px;
   --radius-sm: 6px;
@@ -897,3 +898,41 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .cge-group { border-left: 2px solid #E4E2DA; padding-left: 10px; margin: 10px 0; }
 .cge-sub { display: flex; align-items: center; gap: 6px; margin: 4px 0 4px 0; flex-wrap: wrap; }
 .cge-sub-label { flex: none; font-size: 11px; color: var(--muted, #8a8a82); min-width: 24px; text-align: right; }
+
+/* ---------- 悬浮「还原报表」按钮 + 还原视图（两侧分列、滚动联动） ---------- */
+.fab { position: fixed; right: 26px; bottom: 26px; z-index: 90; display: inline-flex; align-items: center; gap: 6px;
+  padding: 10px 18px; border: none; border-radius: 999px; background: var(--accent); color: #fff;
+  font-size: 13px; font-weight: 600; cursor: pointer; box-shadow: var(--shadow-lg); }
+.fab:hover { filter: brightness(1.08); }
+.rs-mask { position: fixed; inset: 0; z-index: 200; background: rgba(16, 24, 40, .5); display: flex; }
+.rs-panel { margin: auto; width: min(1720px, 96vw); height: min(940px, 92vh); display: flex; flex-direction: column;
+  background: var(--surface); border-radius: var(--radius); box-shadow: var(--shadow-lg); overflow: hidden; }
+.rs-head { display: flex; align-items: center; gap: 12px; padding: 12px 18px; border-bottom: 1px solid var(--border); }
+.rs-title { font-weight: 600; }
+.rs-meta { font-size: 12px; color: var(--text-soft); }
+.rs-head .modal-x { margin-left: auto; }
+.rs-body { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; color: var(--text-soft); }
+.rs-cols { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 1px; background: var(--border); }
+.rs-pane { position: relative; overflow: auto; background: var(--surface); font-family: var(--mono); font-size: 12.5px; }
+/* 面板内容整体取内容宽度（不小于可见宽）：所有段/行等宽铺满可横向滚动的全部范围，
+   行背景（差异高亮）覆盖整行实际长度，横向滚动到最右也不丢高亮 */
+.rs-content { width: max-content; min-width: 100%; }
+.rs-colhead { position: sticky; top: 0; z-index: 2; padding: 4px 10px;
+  font-weight: 600; background: var(--surface-2); border-bottom: 1px solid var(--border); font-family: var(--sans); }
+.rs-seg { border-bottom: 1px dashed var(--border); }
+.rs-segtitle { position: sticky; left: 0; height: 20px; line-height: 20px; padding: 0 10px; font-weight: 600;
+  color: var(--text-soft); background: var(--surface-2); font-family: var(--sans); }
+.rs-line { height: 20px; line-height: 20px; padding: 0 10px; white-space: pre; }
+.rs-line.head, .rs-line.foot { color: var(--text-soft); }
+/* 差异记录高亮：部分匹配 = 红底红边；单侧不匹配 = 灰底（与结果页「存在侧」语义一致） */
+.rs-line.rec.diff { background: var(--diff-bg); box-shadow: inset 3px 0 0 var(--diff-bar); }
+/* 差异字符高亮：A/B 两侧统一深红衬底白字，不再一侧红底一侧绿底 */
+.rs-panel .rs-line.rec .seg-del, .rs-panel .rs-line.rec .seg-ins, .rs-panel .rs-line.rec .seg-rep {
+  background: var(--char-diff-deep); color: #fff; border-radius: 2px; font-weight: 700; }
+.rs-line.rec.only_a, .rs-line.rec.only_b { background: var(--only-present-bg); box-shadow: inset 3px 0 0 var(--text-faint); }
+.rs-legend { display: inline-flex; gap: 8px; font-size: 12px; }
+.rs-legend .lg { padding: 2px 9px; border-radius: 999px; font-weight: 600; }
+.rs-legend .lg.diff { background: var(--diff-bg); color: var(--diff-bar); }
+.rs-legend .lg.only { background: var(--only-present-bg); color: var(--text); }
+.rs-head .mini-btn { margin-left: 4px; }
+.rs-absent { padding: 6px 10px; color: var(--text-faint); font-family: var(--sans); }

@@ -87,7 +87,7 @@ public final class ReportComparator {
     }
 
     /** 折行记录的物理行数（无折行记录 = 1）。 */
-    private static int foldOf(List<Row> rows) {
+    static int foldOf(List<Row> rows) {
         for (Row r : rows) {
             if (r.display() != null && r.display().length > 1) return r.display().length;
         }

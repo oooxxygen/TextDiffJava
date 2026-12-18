@@ -4452,14 +4452,174 @@ const ReportBatchView = {
   <div v-else class="loading">加载中…</div>`,
 };
 
+/* 还原视图：按段重建两侧报表原貌（报表头 + 格式化记录[折行已消除，一条一行] + 报表尾），
+   A/B 两侧分列，任一侧纵向/横向滚动另一侧同步（联动观看）。 */
+const ReportRestoreOverlay = {
+  props: ["jobId", "sourceA", "sourceB"],
+  emits: ["close"],
+  setup(props, { emit }) {
+    const data = ref(null); const loading = ref(true); const err = ref("");
+    const paneA = ref(null); const paneB = ref(null);
+    let lock = false;
+    let jumping = false; // 差异定位引发的程序化滚动（期间不重置定位游标）
+    // 任一侧滚动 → 另一侧同步到相同 scrollTop / scrollLeft；rAF 内互斥，防程序化滚动回环
+    function onScroll(src, dst) {
+      if (src === paneA.value && !jumping) diffIdx.value = -1; // 用户手动滚动：重置差异定位游标
+      if (lock || !src || !dst) return;
+      lock = true;
+      dst.scrollTop = src.scrollTop;
+      dst.scrollLeft = src.scrollLeft;
+      requestAnimationFrame(() => { lock = false; });
+    }
+    async function load() {
+      loading.value = true; err.value = "";
+      try { data.value = await api(`/api/report-jobs/${props.jobId}/restore`); }
+      catch (e) { err.value = e.message; }
+      finally { loading.value = false; }
+    }
+    const onKey = (e) => { if (e.key === "Escape") emit("close"); };
+    onMounted(() => { load(); window.addEventListener("keydown", onKey); });
+    onBeforeUnmount(() => window.removeEventListener("keydown", onKey));
+    const segs = computed(() => (data.value && data.value.segments) || []);
+    const lineCount = (sd) => (sd && sd.present ? sd.header.length + sd.records.length + sd.footer.length : 0);
+    // 段块高度取两侧行数较大者（含段标题行）：两侧行数不同也保持段与段上下对齐
+    const segHeight = (sg) => (Math.max(lineCount(sg.a), lineCount(sg.b)) + 1) * 20;
+    const totalRecords = (side) => segs.value.reduce((n, sg) => n + (sg[side] && sg[side].present ? sg[side].records.length : 0), 0);
+    // 差异统计（按侧计记录数）：mark 与对比结果一致 equal / diff / only_a / only_b
+    const markStats = computed(() => {
+      const s = { a: { diff: 0, only: 0 }, b: { diff: 0, only: 0 } };
+      for (const sg of segs.value) for (const k of ["a", "b"]) {
+        const side = sg[k];
+        if (!side || !side.present) continue;
+        for (const r of side.records) {
+          if (r.mark === "diff") s[k].diff++;
+          else if (r.mark === "only_a" || r.mark === "only_b") s[k].only++;
+        }
+      }
+      return s;
+    });
+    const diffTotal = computed(() => markStats.value.a.diff + markStats.value.a.only
+        + markStats.value.b.diff + markStats.value.b.only);
+    // 上/下一处差异：从当前位置往下/往上找第一条差异记录（越过末/首处则回到首/末处），只在 A 侧面板内定位，
+    // B 侧由滚动联动同步（两侧段块等高对齐）
+    const DIFF_SEL = ".rs-line.rec.diff, .rs-line.rec.only_a, .rs-line.rec.only_b";
+    const diffIdx = ref(-1); // 上次定位到的差异序号；-1 = 未定位（按当前滚动位置就近取）
+    const diffEls = () => (paneA.value ? [...paneA.value.querySelectorAll(DIFF_SEL)] : []);
+    function jumpTo(el) {
+      jumping = true;
+      paneA.value.scrollTop = Math.max(0, el.offsetTop - paneA.value.clientHeight / 3);
+      requestAnimationFrame(() => { jumping = false; });
+    }
+    // 游标在位时按序号前后移动（首尾循环）；未定位时按当前滚动位置往下/往上就近取
+    function stepDiff(delta) {
+      const pane = paneA.value; const els = diffEls();
+      if (!pane || !els.length) return;
+      let idx;
+      if (diffIdx.value >= 0) {
+        idx = (diffIdx.value + delta + els.length) % els.length;
+      } else if (delta > 0) {
+        idx = els.findIndex(e => e.offsetTop > pane.scrollTop + 8);
+        if (idx < 0) idx = 0;
+      } else {
+        idx = -1;
+        for (let i = els.length - 1; i >= 0; i--) {
+          if (els[i].offsetTop < pane.scrollTop - 8) { idx = i; break; }
+        }
+        if (idx < 0) idx = els.length - 1;
+      }
+      diffIdx.value = idx;
+      jumpTo(els[idx]);
+    }
+    const nextDiff = () => stepDiff(1);
+    const prevDiff = () => stepDiff(-1);
+    // 字符级差异（与结果页同一算法 computeOpcodes + segments）：按配对号取 diff 记录对 A/B 文本实时计算，
+    // 差异字符用 seg-del / seg-ins / seg-rep 高亮（equal/单侧记录无配对号，走整行底色）
+    const charSegs = computed(() => {
+      const m = new Map();
+      if (!data.value) return m;
+      const aT = new Map(), bT = new Map();
+      for (const sg of segs.value) {
+        for (const r of (sg.a && sg.a.records) || []) if (r.pair != null) aT.set(r.pair, r.text);
+        for (const r of (sg.b && sg.b.records) || []) if (r.pair != null) bT.set(r.pair, r.text);
+      }
+      for (const [p, a] of aT) {
+        const b = bT.get(p);
+        if (b == null) continue;
+        const ops = computeOpcodes(a, b);
+        m.set(p, { a: segments(a, ops, "a"), b: segments(b, ops, "b") });
+      }
+      return m;
+    });
+    function recSegs(r, side) {
+      if (!r || r.pair == null) return null;
+      const p = charSegs.value.get(r.pair);
+      return p ? p[side] : null;
+    }
+    // 段标题：模板版式签名本身即「段 N」，不再重复段序号
+    const segTitle = (sg) => (sg.sig && sg.sig.startsWith("段 ")) ? sg.sig : "段 " + sg.index + " · " + sg.sig;
+    return { data, loading, err, segs, paneA, paneB, onScroll, segHeight, lineCount, totalRecords, markStats, diffTotal, nextDiff, prevDiff, segTitle, recSegs };
+  },
+  template: `
+  <div class="rs-mask" @click.self="$emit('close')">
+    <div class="rs-panel">
+      <div class="rs-head">
+        <span class="rs-title">⤢ 还原报表</span>
+        <span class="rs-meta" v-if="data">段数 {{ segs.length }} · 折行 {{ data.fold_lines }} 行（每条记录还原为一行）· 记录 {{ totalRecords('a') }} / {{ totalRecords('b') }} · 两侧滚动联动</span>
+        <span class="rs-legend" v-if="data">
+          <span class="lg diff" title="与对比结果一致：部分匹配（内容有差异）的记录">部分匹配 {{ markStats.a.diff }} / {{ markStats.b.diff }}</span>
+          <span class="lg only" title="仅一侧存在的记录（单侧不匹配）">单侧 {{ markStats.a.only + markStats.b.only }}</span>
+        </span>
+        <button class="mini-btn" v-if="data" @click="prevDiff" :disabled="!diffTotal"
+                title="在 A 侧面板内跳到上一条差异记录，B 侧随联动同步">上一处差异 ⇡</button>
+        <button class="mini-btn" v-if="data" @click="nextDiff" :disabled="!diffTotal"
+                title="在 A 侧面板内跳到下一条差异记录，B 侧随联动同步">下一处差异 ⇣</button>
+        <button class="modal-x" @click="$emit('close')" title="关闭（Esc）">✕</button>
+      </div>
+      <div class="rs-body" v-if="loading">还原中…</div>
+      <div class="rs-body" v-else-if="err"><div class="error-box" style="margin:14px;">{{ err }}</div></div>
+      <div class="rs-cols" v-else>
+        <div class="rs-pane" ref="paneA" @scroll="onScroll(paneA, paneB)">
+          <div class="rs-content">
+            <div class="rs-colhead">{{ sourceA || 'A' }}</div>
+            <div class="rs-seg" v-for="sg in segs" :key="'a' + sg.index" :style="{ minHeight: segHeight(sg) + 'px' }">
+              <div class="rs-segtitle">{{ segTitle(sg) }}（{{ lineCount(sg.a) }} 行）</div>
+              <template v-if="sg.a.present">
+                <div class="rs-line head" v-for="(l, i) in sg.a.header" :key="'h' + i">{{ l }}</div>
+                <div class="rs-line rec" :class="r.mark" v-for="(r, i) in sg.a.records" :key="'r' + i"><template v-if="recSegs(r, 'a')"><span v-for="(cs, ci) in recSegs(r, 'a')" :key="ci" :class="cs.cls">{{ cs.text }}</span></template><template v-else>{{ r.text }}</template></div>
+                <div class="rs-line foot" v-for="(l, i) in sg.a.footer" :key="'f' + i">{{ l }}</div>
+              </template>
+              <div class="rs-absent" v-else>（{{ sourceA || 'A' }} 侧无此段）</div>
+            </div>
+          </div>
+        </div>
+        <div class="rs-pane" ref="paneB" @scroll="onScroll(paneB, paneA)">
+          <div class="rs-content">
+            <div class="rs-colhead">{{ sourceB || 'B' }}</div>
+            <div class="rs-seg" v-for="sg in segs" :key="'b' + sg.index" :style="{ minHeight: segHeight(sg) + 'px' }">
+              <div class="rs-segtitle">{{ segTitle(sg) }}（{{ lineCount(sg.b) }} 行）</div>
+              <template v-if="sg.b.present">
+                <div class="rs-line head" v-for="(l, i) in sg.b.header" :key="'h' + i">{{ l }}</div>
+                <div class="rs-line rec" :class="r.mark" v-for="(r, i) in sg.b.records" :key="'r' + i"><template v-if="recSegs(r, 'b')"><span v-for="(cs, ci) in recSegs(r, 'b')" :key="ci" :class="cs.cls">{{ cs.text }}</span></template><template v-else>{{ r.text }}</template></div>
+                <div class="rs-line foot" v-for="(l, i) in sg.b.footer" :key="'f' + i">{{ l }}</div>
+              </template>
+              <div class="rs-absent" v-else>（{{ sourceB || 'B' }} 侧无此段）</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>`,
+};
+
 /* 报表结果页：摘要卡（条数/表头表尾/匹配统计/条数核对）+ 三分区（表头 / 业务内容 / 表尾）。 */
 const ReportResultView = {
-  components: { ReportZone },
+  components: { ReportZone, ReportRestoreOverlay },
   emits: ["back"],
   props: ["jobId"],
   setup(props, { emit }) {
     const { scrollSyncOn, toggle: toggleScrollSync } = useScrollSyncToggle(); // A/B 滚动联动开关
     const sum = ref(null); let timer = null;
+    const restoreOpen = ref(false); // 悬浮「还原报表」视图
     async function load() {
       try {
         sum.value = await api(`/api/report-jobs/${props.jobId}/summary`);
@@ -4524,7 +4684,7 @@ const ReportResultView = {
       return lines;
     });
     const exportHref = computed(() => `/api/report-jobs/${props.jobId}/export`);
-    return { sum, s, cfg, confHit, confHint, busyRerun, rerunErr, doRerun, fileName, countCheckText, exportHref, REPORT_STATUS, sourceA, sourceB, monitorMap, scrollSyncOn, toggleScrollSync, goBack: () => emit("back") };
+    return { sum, s, cfg, confHit, confHint, busyRerun, rerunErr, doRerun, fileName, countCheckText, exportHref, REPORT_STATUS, sourceA, sourceB, monitorMap, scrollSyncOn, toggleScrollSync, restoreOpen, goBack: () => emit("back") };
   },
   template: `
   <div v-if="sum">
@@ -4617,6 +4777,10 @@ const ReportResultView = {
       <ReportZone :job-id="jobId" section="data" zone="equal" title="业务内容 · 完全匹配（已按字段排序对齐）" tone="equal"
                   :default-open="false" :source-a="sourceA" :source-b="sourceB" :monitor-map="monitorMap" :cond-tips="condTips" :key="'d3' + jobId + '-' + (sum.finished_at || 0)" />
     </template>
+    <!-- 悬浮还原按钮：按段还原完整报表（报表头 + 段内全部记录[消除折行] + 报表尾），新旧两侧分列联动 -->
+    <button class="fab" v-if="sum.status === 'done'" @click="restoreOpen = true"
+            title="按段还原完整报表：报表头 + 段内全部记录（消除折行，一条一行）+ 报表尾；新旧两侧分列、滚动联动">⤢ 还原报表</button>
+    <ReportRestoreOverlay v-if="restoreOpen" :job-id="jobId" :source-a="sourceA" :source-b="sourceB" @close="restoreOpen = false" />
   </div>
   <div v-else class="loading">加载中…</div>`,
 };
