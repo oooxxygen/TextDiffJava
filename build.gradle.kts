@@ -12,7 +12,7 @@ plugins {
 }
 
 group = "com.textdiff"
-version = "0.9.25F"
+version = "0.9.26F"
 
 java {
     toolchain { languageVersion = JavaLanguageVersion.of(21) }
