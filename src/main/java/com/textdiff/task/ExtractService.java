@@ -354,7 +354,11 @@ public final class ExtractService implements AutoCloseable {
     }
 
     private static String base(String path) {
-        return path == null ? "" : Path.of(path).getFileName().toString();
+        if (path == null) return "";
+        // 双分隔符切分：UI 提交的 Windows 路径（反斜杠）在 Linux 服务端同样取到文件名；
+        // 单用 Path.getFileName() 在 Linux 上不识别 '\'，会整串当文件名。
+        int i = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+        return i >= 0 ? path.substring(i + 1) : path;
     }
 
     @Override public void close() {
