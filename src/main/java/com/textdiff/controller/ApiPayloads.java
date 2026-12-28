@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.textdiff.engine.CompareConfig;
 import com.textdiff.engine.CondGroup;
 import com.textdiff.engine.CondPredicate;
+import com.textdiff.engine.JoinConfig;
 import com.textdiff.engine.Rules;
 
 import java.util.ArrayList;
@@ -23,15 +24,63 @@ final class ApiPayloads {
             String key_seq, String omit_seq, String pri_seq, String addmod, List<String> column_names,
             JsonNode replace_rules, String label, String group, String kind,
             List<Pair> pairs, List<List<String>> incr_conds, List<String> incr_cond,
-            List<Map<String, Object>> cond_groups) {
+            List<Map<String, Object>> cond_groups,
+            String join_key_seq, String join_target_key_seq, String join_fetch_seq,
+            String join_file_pattern, String join_dir_a, String join_dir_b,
+            String join_label, String join_delimiter, String join_encoding, String join_trailer_prefix,
+            Boolean trim_space) {
         record Pair(String a, String b) {}
+    }
+
+    /** 标准对比的双向关联字段（10 个 join_* 键）。 */
+    static final List<String> STD_JOIN_KEYS = List.of(
+            "join_key_seq", "join_target_key_seq", "join_fetch_seq", "join_file_pattern",
+            "join_dir_a", "join_dir_b", "join_label", "join_delimiter", "join_encoding", "join_trailer_prefix");
+
+    static Map<String, Object> joinMap(ComparePayload p) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        if (p == null) return m;
+        m.put("join_key_seq", p.join_key_seq());
+        m.put("join_target_key_seq", p.join_target_key_seq());
+        m.put("join_fetch_seq", p.join_fetch_seq());
+        m.put("join_file_pattern", p.join_file_pattern());
+        m.put("join_dir_a", p.join_dir_a());
+        m.put("join_dir_b", p.join_dir_b());
+        m.put("join_label", p.join_label());
+        m.put("join_delimiter", p.join_delimiter());
+        m.put("join_encoding", p.join_encoding());
+        m.put("join_trailer_prefix", p.join_trailer_prefix());
+        return m;
+    }
+
+    /** 标准关联组装：请求体 10 个键全非空则构建 JoinConfig，全空返回 null；非法抛 IAE。 */
+    static JoinConfig standardJoinFromBody(Map<String, Object> body) {
+        return com.textdiff.custom.CustomFormatPayloads.joinStandardFromBody(body, false);
+    }
+
+    static boolean hasJoinPayload(ComparePayload p) {
+        Map<String, Object> m = joinMap(p);
+        for (String k : STD_JOIN_KEYS) if (notBlank((String) m.get(k))) return true;
+        return false;
+    }
+
+    static boolean hasJoinKeys(ComparePayload p) {
+        Map<String, Object> m = joinMap(p);
+        for (String k : STD_JOIN_KEYS) if (m.get(k) != null) return true;
+        return false;
+    }
+
+    private static boolean notBlank(String s) {
+        return s != null && !s.isBlank();
     }
 
     /** 拼装 legacy 行（1-based 序列），再经 parseLegacy+toLegacyLine 规范化。 */
     static String buildLegacyLine(ComparePayload p) {
         if (p.config_text() != null && !p.config_text().isBlank()) {
-            return Rules.toLegacyLine(Rules.parseLegacy(p.config_text(),
-                    JobDefaults.DELIM, JobDefaults.TRAILER), true);
+            CompareConfig cc = Rules.parseLegacy(p.config_text(), JobDefaults.DELIM, JobDefaults.TRAILER);
+            if (hasJoinKeys(p)) cc.join = hasJoinPayload(p) ? standardJoinFromBody(joinMap(p)) : null;
+            if (p.trim_space() != null) cc.trimSpace = p.trim_space();
+            return Rules.toLegacyLine(cc, true);
         }
         StringBuilder sb = new StringBuilder();
         sb.append(p.nickname() == null || p.nickname().isBlank() ? "JOB" : p.nickname().strip());
@@ -51,8 +100,16 @@ final class ApiPayloads {
         sb.append(":SRCA=").append(p.source_a() == null || p.source_a().isBlank() ? "A" : p.source_a().strip());
         sb.append(":SRCB=").append(p.source_b() == null || p.source_b().isBlank() ? "B" : p.source_b().strip());
         sb.append(":TRAILER=").append(p.trailer_prefix() == null ? "" : p.trailer_prefix());
-        return Rules.toLegacyLine(Rules.parseLegacy(sb.toString(),
-                JobDefaults.DELIM, JobDefaults.TRAILER), true);
+        CompareConfig cfg = Rules.parseLegacy(sb.toString(), JobDefaults.DELIM, JobDefaults.TRAILER);
+        if (hasJoinKeys(p)) cfg.join = hasJoinPayload(p) ? standardJoinFromBody(joinMap(p)) : null;
+        if (p.trim_space() != null) cfg.trimSpace = p.trim_space();
+        return Rules.toLegacyLine(cfg, true);
+    }
+
+    /** 空/空白 → 空列表；否则 Rules.parseSeq（1-based → 0-based；非法值抛 IAE）。 */
+    static List<Integer> parseSeqOrEmpty(String seq) {
+        if (seq == null || seq.isBlank()) return List.of();
+        return Rules.parseSeq(seq.strip());
     }
 
     /**
@@ -172,6 +229,20 @@ final class ApiPayloads {
         // 条件对比组定义（[] 段；key/omit/ignore 为 null = 继承顶层令牌）：配置编辑与徽章悬浮的规则文本来源
         m.put("cond_enabled", cfg.condEnabled());
         if (cfg.condEnabled()) m.put("cond_defs", condDefsOf(cfg));
+        m.put("trim_space", cfg.trimSpace);
+        // 标准双向关联回显（无 join 时 enabled=false，其余 null）
+        JoinConfig join = cfg.join;
+        m.put("join_enabled", join != null && join.enabled());
+        m.put("join_key_seq", join == null ? null : seq1based(join.keyColumns()));
+        m.put("join_target_key_seq", join == null ? null : seq1based(join.targetKeyColumns()));
+        m.put("join_fetch_seq", join == null ? null : seq1based(join.fetchColumns()));
+        m.put("join_file_pattern", join == null ? null : join.filePattern());
+        m.put("join_dir_a", join == null ? null : join.dirA());
+        m.put("join_dir_b", join == null ? null : join.dirB());
+        m.put("join_label", join == null ? null : join.label());
+        m.put("join_delimiter", join == null ? null : join.delimiter());
+        m.put("join_encoding", join == null ? null : join.encoding());
+        m.put("join_trailer_prefix", join == null ? null : join.trailerPrefix());
         m.put("group", ownershipGroup != null && !ownershipGroup.isEmpty()
                 ? ownershipGroup
                 : (cfg.group == null || cfg.group.isEmpty() ? cfg.nickname : cfg.group));

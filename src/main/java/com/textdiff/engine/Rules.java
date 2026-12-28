@@ -26,7 +26,9 @@ public final class Rules {
 
     private static final String[] EXT_KEYS = {
             "KEYSEQ", "OMITSEQ", "IGNORESEQ", "DELIM", "ENCA", "ENCB",
-            "SRCA", "SRCB", "TRAILER", "REPLACE", "COLS", "MTIME", "PRISEQ", "ADDMOD"
+            "SRCA", "SRCB", "TRAILER", "REPLACE", "COLS", "MTIME", "PRISEQ", "ADDMOD",
+            "JOINKEY", "JOINKEYPAT", "JOINKEYPAT61", "JOINCOL", "JOINFETCH", "JOINFILE",
+            "JOINLABEL", "JOINDELIM", "JOINENC", "JOINTRAILER", "JOINDIRA", "JOINDIRB", "TRIMSPACE"
     };
     private static final Pattern TOKEN_SPLIT =
             Pattern.compile(":(?=(?:" + String.join("|", EXT_KEYS) + ")=)");
@@ -102,6 +104,11 @@ public final class Rules {
         if (head.length < 2) throw new IllegalArgumentException("配置至少需包含 昵称:通配名: " + text);
 
         CompareConfig cfg = new CompareConfig();
+        // 关联文本补充取数令牌原始值（循环后统一按模式组装并校验）
+        String jKey = null, jKeyPat = null, jKeyPat61 = null, jCol = null, jFetch = null,
+                jFile = null, jLabel = null, jDelim = null, jEnc = null, jTrailer = null,
+                jDirA = null, jDirB = null;
+        boolean anyJoin = false;
         cfg.delimiter = delimiter;
         cfg.trailerPrefix = trailerPrefix;
         cfg.nickname = head[0].strip();
@@ -132,7 +139,36 @@ public final class Rules {
                     cfg.priSeqSet = true;
                 }
                 case "ADDMOD" -> cfg.incrFields = parseAddmod(value.strip());
+                case "TRIMSPACE" -> cfg.trimSpace = "1".equals(value.strip()) || "true".equalsIgnoreCase(value.strip());
+                case "JOINDIRA" -> { jDirA = decodeFirst(value.strip()); anyJoin = true; }
+                case "JOINDIRB" -> { jDirB = decodeFirst(value.strip()); anyJoin = true; }
+                case "JOINKEY" -> { jKey = value.strip(); anyJoin = true; }
+                case "JOINKEYPAT" -> { jKeyPat = value.strip(); anyJoin = true; }
+                case "JOINKEYPAT61" -> { jKeyPat61 = value.strip(); anyJoin = true; }
+                case "JOINCOL" -> { jCol = value.strip(); anyJoin = true; }
+                case "JOINFETCH" -> { jFetch = value.strip(); anyJoin = true; }
+                case "JOINFILE" -> { jFile = value.strip(); anyJoin = true; }
+                case "JOINLABEL" -> { jLabel = value.strip(); anyJoin = true; }
+                case "JOINDELIM" -> { jDelim = value.strip(); anyJoin = true; }
+                case "JOINENC" -> { jEnc = value.strip(); anyJoin = true; }
+                case "JOINTRAILER" -> { jTrailer = value.strip(); anyJoin = true; }
                 default -> { /* MTIME 等忽略 */ }
+            }
+        }
+        if (anyJoin) {
+            if (jKeyPat != null || jKeyPat61 != null) {
+                if (jKey != null && !jKey.isEmpty()) {
+                    throw new IllegalArgumentException("关联配置不支持同时配置 JOINKEY 与 JOINKEYPAT/JOINKEYPAT61");
+                }
+                cfg.join = JoinConfig.custom(decodeFirst(jKeyPat), decodeFirst(jKeyPat61),
+                        parseSeqOrEmpty(jCol), parseSeqOrEmpty(jFetch), jDirA == null ? "" : jDirA,
+                        jDirB == null ? "" : jDirB, decodeFirst(jFile), decodeFirst(jLabel),
+                        decodeFirst(jDelim), jEnc == null ? "" : jEnc, decodeFirst(jTrailer));
+            } else {
+                cfg.join = JoinConfig.standard(parseSeqOrEmpty(jKey), parseSeqOrEmpty(jCol),
+                        parseSeqOrEmpty(jFetch), jDirA == null ? "" : jDirA, jDirB == null ? "" : jDirB,
+                        decodeFirst(jFile), decodeFirst(jLabel), decodeFirst(jDelim),
+                        jEnc == null ? "" : jEnc, decodeFirst(jTrailer));
             }
         }
         for (String seg : cond.groups()) cfg.condGroups.add(parseCondGroup(seg));
@@ -335,6 +371,27 @@ public final class Rules {
             if (!cfg.columnNames.isEmpty()) parts.add("COLS=" + encodeStringList(cfg.columnNames));
             if (cfg.priSeqSet) parts.add("PRISEQ=" + cfg.priSeq); // 仅显式配置写回（缺省 5 不落行）
             if (!cfg.incrFields.isEmpty()) parts.add("ADDMOD=" + addmod1based(cfg.incrFields));
+            if (cfg.trimSpace) parts.add("TRIMSPACE=1");
+            JoinConfig j = cfg.join;
+            if (j != null && j.enabled()) {
+                if (!j.custom()) {
+                    if (!j.keyColumns().isEmpty()) parts.add("JOINKEY=" + seq1based(j.keyColumns()));
+                } else {
+                    if (!j.keyPattern().isEmpty()) parts.add("JOINKEYPAT=" + encodeFirst(j.keyPattern()));
+                    if (!j.scene61KeyPattern().isEmpty()) {
+                        parts.add("JOINKEYPAT61=" + encodeFirst(j.scene61KeyPattern()));
+                    }
+                }
+                if (!j.dirA().isEmpty()) parts.add("JOINDIRA=" + encodeFirst(j.dirA()));
+                if (!j.dirB().isEmpty()) parts.add("JOINDIRB=" + encodeFirst(j.dirB()));
+                if (!j.targetKeyColumns().isEmpty()) parts.add("JOINCOL=" + seq1based(j.targetKeyColumns()));
+                if (!j.fetchColumns().isEmpty()) parts.add("JOINFETCH=" + seq1based(j.fetchColumns()));
+                if (!j.filePattern().isEmpty()) parts.add("JOINFILE=" + encodeFirst(j.filePattern()));
+                if (!j.label().isEmpty()) parts.add("JOINLABEL=" + encodeFirst(j.label()));
+                if (!j.delimiter().isEmpty()) parts.add("JOINDELIM=" + encodeFirst(j.delimiter()));
+                if (!j.encoding().isEmpty()) parts.add("JOINENC=" + j.encoding());
+                if (!j.trailerPrefix().isEmpty()) parts.add("JOINTRAILER=" + encodeFirst(j.trailerPrefix()));
+            }
         }
         String line = String.join(":", parts);
         // 条件对比段随规则身份回写（不受 full 开关裁剪，配置行往返无损）
@@ -422,6 +479,24 @@ public final class Rules {
 
     private static String seq1based(List<Integer> cols) {
         return cols.stream().map(c -> String.valueOf(c + 1)).collect(Collectors.joining("/"));
+    }
+
+    /** 空串 → 空列表；否则 parseSeq（1-based → 0-based）。 */
+    private static List<Integer> parseSeqOrEmpty(String seq) {
+        if (seq == null || seq.isBlank()) return List.of();
+        return parseSeq(seq);
+    }
+
+    /** 单元素字符串列表 base64(JSON) 编码（JOIN* 文本令牌，规避 ':' 与空格）。 */
+    public static String encodeFirst(String s) {
+        return encodeStringList(List.of(s == null ? "" : s));
+    }
+
+    /** 单元素字符串列表 base64(JSON) 解码（空/坏值 → 空串）。 */
+    public static String decodeFirst(String token) {
+        if (token == null || token.isEmpty()) return "";
+        List<String> list = decodeStringList(token);
+        return list.isEmpty() ? "" : list.get(0);
     }
 
     private static String blankTo(String v, String def) {

@@ -1,8 +1,10 @@
 package com.textdiff.custom;
 
 import com.textdiff.engine.Encoding;
+import com.textdiff.engine.JoinEnricher;
 import com.textdiff.engine.RowDiff;
 import com.textdiff.store.BatchRecord;
+import com.textdiff.store.FieldMapStore;
 import com.textdiff.store.JobMeta;
 import com.textdiff.store.JobRecord;
 import com.textdiff.store.JobStore;
@@ -39,12 +41,17 @@ public final class CustomCompareService implements AutoCloseable {
 
     private final JobStore store;
     private final Path resultsRoot;
+    private final FieldMapStore fieldMaps;
+    private final long maxInMemoryBytes;
     private final ExecutorService pool;
     private final ConcurrentMap<String, Future<?>> tasks = new ConcurrentHashMap<>();
 
-    public CustomCompareService(JobStore store, Path resultsRoot, int threads) {
+    public CustomCompareService(JobStore store, Path resultsRoot, int threads,
+                                FieldMapStore fieldMaps, long maxInMemoryBytes) {
         this.store = store;
         this.resultsRoot = resultsRoot;
+        this.fieldMaps = fieldMaps;
+        this.maxInMemoryBytes = maxInMemoryBytes;
         this.pool = Executors.newFixedThreadPool(Math.max(1, threads), r -> {
             Thread t = new Thread(r, "custom-runner");
             t.setDaemon(true);
@@ -174,9 +181,25 @@ public final class CustomCompareService implements AutoCloseable {
             CustomCompareEngine.Result result = CustomCompareEngine.compare(la, lb, cfg);
 
             Path dir = Path.of(job.resultDir);
+            List<RowDiff> rows = result.rows();
+            JobMeta.Join joinMeta = null;
+            if (cfg.join() != null && cfg.join().enabled()) {
+                List<String> names = JoinEnricher.fetchNames(fieldMaps, cfg.join().filePattern(),
+                        cfg.join().fetchColumns().size());
+                final SceneSorter.Spec sceneSpec = cfg.compiledSceneSort();
+                java.util.function.Function<RowDiff, String> scene61KeyFn = r -> {
+                    String[] cols = r.aCols != null ? r.aCols : r.bCols;
+                    if (cols == null || cols.length == 0 || sceneSpec == null) return null;
+                    return SceneSorter.blockKey(java.util.Arrays.asList(cols), sceneSpec);
+                };
+                JoinEnricher.BatchResult br = JoinEnricher.runCustom(rows, cfg.join(), fa, fb,
+                        dir.resolve("join-tmp"), names, scene61KeyFn);
+                rows = br.rows();
+                joinMeta = br.meta();
+            }
             ResultFiles.JsonlSink sink = ResultFiles.JsonlSink.create(dir.resolve(ResultFiles.RESULT_JSONL));
             try (sink) {
-                for (RowDiff r : result.rows()) sink.addRow(r);
+                for (RowDiff r : rows) sink.addRow(r);
             }
             CustomSummary s = result.summary();
             writeJson(dir.resolve(SUMMARY_JSON), s);
@@ -193,6 +216,8 @@ public final class CustomCompareService implements AutoCloseable {
             meta.zoneEqual = sink.zoneEqual;
             meta.zoneDiff = sink.zoneDiff;
             meta.zoneUnmatched = sink.zoneUnmatched;
+            meta.zoneTrailer = sink.zoneTrailer;
+            meta.join = joinMeta;
             ResultFiles.writeMeta(dir, meta);
 
             JobRecord cur = store.getJob(jobId);
@@ -228,6 +253,16 @@ public final class CustomCompareService implements AutoCloseable {
         String[] src = srcNames(job.configLine);
         out.put("source_a", src[0]);
         out.put("source_b", src[1]);
+        CustomFormat cfg = CustomFormat.fromConfigLine(job.configLine);
+        out.putAll(CustomFormatPayloads.joinEcho(cfg == null ? null : cfg.join()));
+        JobMeta meta = null;
+        try {
+            meta = ResultFiles.readMeta(Path.of(job.resultDir));
+        } catch (RuntimeException ignored) {
+            // 旧结果/未完成作业无 meta.json
+        }
+        out.put("join_meta", meta != null ? meta.join : null);
+        out.put("conf_name", cfg != null && !cfg.confName().isEmpty() ? cfg.confName() : null);
         return out;
     }
 

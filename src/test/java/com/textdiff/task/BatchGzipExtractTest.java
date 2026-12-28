@@ -87,7 +87,9 @@ class BatchGzipExtractTest {
         Path dirB = dir.resolve("B");
         Files.createDirectories(dirA);
         Files.createDirectories(dirB);
-        Files.writeString(dirA.resolve("bad.ew1.gz.202601011"), "这不是gzip内容");
+        // 真 gzip 魔数（1F 8B）但压缩体损坏：探测为压缩文件 → 解压失败
+        Files.write(dirA.resolve("bad.ew1.gz.202601011"),
+                new byte[]{0x1f, (byte) 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0x42});
         gz(dirB.resolve("bad.ew1.gz.202601011"), "K1,1\n");
         List<String> configLines = List.of("TEST:bad.ew1:KEYSEQ=1:DELIM=,");
         try (DualJobStore store = new DualJobStore(dir.resolve("store"), false);

@@ -269,6 +269,8 @@ final class ApiViews {
         m.put("ai_status", job.aiStatus);
         m.put("incr_state", job.incrState == null || job.incrState.isEmpty() ? null : job.incrState);
         m.put("incr", meta != null ? meta.incr : null);
+        // 关联文本补充取数统计（未配置/旧结果无 meta.json 时为 null）
+        m.put("join", meta != null ? meta.join : null);
         m.put("conf_file", job.confFile);
         m.put("config", config);
         if (meta != null && meta.dynCols != null && !meta.dynCols.isEmpty()) m.put("dyn_cols", meta.dynCols);
@@ -307,6 +309,7 @@ final class ApiViews {
             m.put("status", r.status);
             m.put("section", r.section);
             m.put("a_cols", r.aCols);
+            // bCols 为 null 仅见于旧 JSONL 或未参与关联的单侧行；新作业 equal 行已携带 B 真实原值
             m.put("b_cols", r.bCols != null ? r.bCols
                     : com.textdiff.engine.Status.EQUAL.equals(r.status) ? r.aCols : null);
             m.put("diff_cols", r.diffCols);
@@ -314,6 +317,8 @@ final class ApiViews {
             if (r.bRaw != null) m.put("b_raw", r.bRaw);
             if (r.dyn != null && !r.dyn.isEmpty()) m.put("dyn", r.dyn);
             if (r.cond >= 0) m.put("cond", r.cond);
+            if (r.sup != null) m.put("sup", r.sup);
+            if (r.link != null) m.put("link", r.link);
             out.add(m);
         }
         return out;

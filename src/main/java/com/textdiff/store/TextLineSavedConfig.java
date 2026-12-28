@@ -9,7 +9,16 @@ package com.textdiff.store;
  */
 public record TextLineSavedConfig(String nickname, String groupName, String fileRegex,
                                   String keyPositions, String encodingA, String encodingB,
-                                  String sourceA, String sourceB, String label, long createdAt) {
+                                  String sourceA, String sourceB, String label, long createdAt,
+                                  com.textdiff.engine.JoinConfig join) {
+
+    /** 10 参兼容构造（无关联配置）。 */
+    public TextLineSavedConfig(String nickname, String groupName, String fileRegex,
+                               String keyPositions, String encodingA, String encodingB,
+                               String sourceA, String sourceB, String label, long createdAt) {
+        this(nickname, groupName, fileRegex, keyPositions, encodingA, encodingB,
+                sourceA, sourceB, label, createdAt, null);
+    }
 
     public TextLineSavedConfig {
         nickname = nickname == null ? "" : nickname.strip();

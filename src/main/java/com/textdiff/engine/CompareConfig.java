@@ -32,6 +32,10 @@ public final class CompareConfig {
     public Set<String> omitSubLabels = new LinkedHashSet<>();
     /** 条件对比组（配置行尾部 [] 段；空 = 未开启条件对比，行为与既有完全一致）。 */
     public List<CondGroup> condGroups = new ArrayList<>();
+    /** 去空格前处理开关（默认关）：开启后比较/建键前去除栏位首尾半/全角空格与制表符，展示仍用原值。 */
+    public boolean trimSpace = false;
+    /** 关联文本补充取数配置（null = 未配置关联）。 */
+    public JoinConfig join;
 
     /** 是否开启条件对比（存在至少一个条件组）。 */
     public boolean condEnabled() {

@@ -34,6 +34,7 @@ public class ConfigWriteGuard implements HandlerInterceptor {
             "/api/compare-groups",
             "/api/split-configs",
             "/api/textline-configs",
+            "/api/custom-configs",       // 自定义格式对比命名配置（增删改/导入）
             "/api/knowledge"             // 知识库条目增删改（查询与 /analyze-knowledge 触发不受限）
     );
 

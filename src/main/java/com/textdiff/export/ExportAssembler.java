@@ -36,6 +36,17 @@ public final class ExportAssembler {
         return compareConfig(job).columnNames;
     }
 
+    /** 关联补充信息（meta.join；未配置/无 meta 返回 null）。 */
+    public static com.textdiff.store.JobMeta.Join joinOf(JobRecord job) {
+        if (job.resultDir == null || job.resultDir.isBlank()) return null;
+        try {
+            com.textdiff.store.JobMeta meta = ResultFiles.readMeta(Path.of(job.resultDir));
+            return meta == null ? null : meta.join;
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
     /** CTIS 虚拟子列描述（meta.dyn_cols；无则为 null——非展开作业零开销）。 */
     public static List<com.textdiff.store.JobMeta.DynCol> dynCols(JobRecord job) {
         if (job.resultDir == null || job.resultDir.isBlank()) return null;
@@ -75,14 +86,15 @@ public final class ExportAssembler {
     public static List<Path> writeFullCsv(Path dir, String baseName, JobRecord job, Predicate<RowDiff> filter) {
         CompareConfig cfg = compareConfig(job);
         List<com.textdiff.store.JobMeta.DynCol> dyn = dynCols(job);
-        int width = scanFullWidth(job, filter);
+        com.textdiff.store.JobMeta.Join join = joinOf(job);
+        int width = scanFullWidth(job, filter, join);
         return streamCsv(dir, baseName, "_全量.csv", job, filter,
                 new PartedRowWriter() {
                     @Override public void header(java.io.BufferedWriter w) throws java.io.IOException {
-                        CsvExporter.writeFullHeader(w, cfg.columnNames, width, dyn);
+                        CsvExporter.writeFullHeader(w, cfg.columnNames, width, dyn, join);
                     }
                     @Override public boolean row(java.io.BufferedWriter w, RowDiff r) throws java.io.IOException {
-                        CsvExporter.writeFullRow(w, r, cfg.columnNames, width, dyn, cfg.sourceA, cfg.sourceB, cfg);
+                        CsvExporter.writeFullRow(w, r, cfg.columnNames, width, dyn, cfg.sourceA, cfg.sourceB, cfg, join);
                         return true;
                     }
                 });
@@ -98,14 +110,15 @@ public final class ExportAssembler {
                                           java.util.Map<Integer, com.textdiff.store.DiscardField> monitor) {
         CompareConfig cfg = compareConfig(job);
         List<com.textdiff.store.JobMeta.DynCol> dyn = dynCols(job);
+        com.textdiff.store.JobMeta.Join join = joinOf(job);
         return streamCsv(dir, base(job), "_差异.csv", job, filter,
                 new PartedRowWriter() {
                     @Override public void header(java.io.BufferedWriter w) throws java.io.IOException {
-                        CsvExporter.writeDiffRecHeader(w, cfg.condEnabled());
+                        CsvExporter.writeDiffRecHeader(w, cfg.condEnabled(), join);
                     }
                     @Override public boolean row(java.io.BufferedWriter w, RowDiff r) throws java.io.IOException {
                         return CsvExporter.writeDiffRecRow(w, r, cfg.columnNames, dyn, monitor,
-                                cfg.sourceA, cfg.sourceB, cfg);
+                                cfg.sourceA, cfg.sourceB, cfg, join);
                     }
                 });
     }
@@ -140,26 +153,31 @@ public final class ExportAssembler {
         CompareConfig cfg = compareConfig(job);
         List<String> names = cfg.columnNames;
         List<com.textdiff.store.JobMeta.DynCol> dyn = dynCols(job);
+        com.textdiff.store.JobMeta.Join join = joinOf(job);
         return streamCsv(dir, base(job), "_仅差异栏位.csv", job, filter,
                 new PartedRowWriter() {
                     @Override public void header(java.io.BufferedWriter w) throws java.io.IOException {
-                        CsvExporter.writeDiffHeader(w, cfg.sourceA, cfg.sourceB, cfg.condEnabled());
+                        CsvExporter.writeDiffHeader(w, cfg.sourceA, cfg.sourceB, cfg.condEnabled(), join);
                     }
                     @Override public boolean row(java.io.BufferedWriter w, RowDiff r) throws java.io.IOException {
-                        return CsvExporter.writeDiffRow(w, r, names, dyn, cfg);
+                        return CsvExporter.writeDiffRow(w, r, names, dyn, cfg, join);
                     }
                 });
     }
 
     /** 全量 CSV 列宽 = 各行 A/B 栏位数的最大值（流式扫描，仅取长度不驻留行）。 */
-    private static int scanFullWidth(JobRecord job, Predicate<RowDiff> filter) {
+    private static int scanFullWidth(JobRecord job, Predicate<RowDiff> filter,
+                                     com.textdiff.store.JobMeta.Join join) {
+        int k = join != null && join.fetchColumns != null ? join.fetchColumns.size() : 0;
         try (var stream = ResultFiles.stream(Path.of(job.resultDir).resolve(ResultFiles.RESULT_JSONL))) {
             int[] width = {0};
             stream.filter(filter).forEach(r -> {
-                if (r.aCols != null) width[0] = Math.max(width[0], r.aCols.length);
-                if (r.bCols != null) width[0] = Math.max(width[0], r.bCols.length);
+                int extra = r.link != null ? k : 0;
+                int la = r.aCols != null ? Math.max(0, r.aCols.length - extra) : 0;
+                int lb = r.bCols != null ? Math.max(0, r.bCols.length - extra) : 0;
+                width[0] = Math.max(width[0], Math.max(la, lb));
             });
-            return width[0];
+            return k > 0 ? width[0] + k : width[0];
         }
     }
 

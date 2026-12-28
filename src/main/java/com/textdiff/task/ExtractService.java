@@ -2,6 +2,7 @@ package com.textdiff.task;
 
 import com.textdiff.config.AppConfig;
 import com.textdiff.config.AppPaths;
+import com.textdiff.engine.Encoding;
 import com.textdiff.engine.Rules;
 import com.textdiff.store.BatchRecord;
 import com.textdiff.store.JobRecord;
@@ -96,22 +97,27 @@ public final class ExtractService implements AutoCloseable {
         return n;
     }
 
-    /** 字段映射/配置查询名：压缩文件（*.gz[.9位数字]）取解压后逻辑名，普通文件取文件名。
-     *  纯字符串提取、对 / 与 \ 两种分隔符均稳健（不碰磁盘，运行平台与路径风格可不一致——
-     *  Linux 部署收到 Windows 风格路径也按文件名拆；Path.of 在 POSIX 下会把 \ 当普通字符）。 */
+    /**
+     * 字段映射/配置查询名：确认为真 gzip 的文件（*.gz[.9位数字] 且魔数 1F 8B）取解压后逻辑名，其余取原始文件名。
+     * 魔数无法读取时退回文件名原样（保守不误剥离）。
+     */
     public static String lookupName(String path) {
         if (path == null || path.isBlank()) return path;
-        String n = path;
-        int i = Math.max(n.lastIndexOf('/'), n.lastIndexOf('\\'));
-        if (i >= 0) n = n.substring(i + 1);
-        return isGzipName(n) ? logicalName(n) : n;
+        String n = base(path);
+        if (!isGzipName(n)) return n;
+        return Encoding.isGzip(Path.of(path)) ? logicalName(n) : n;
     }
 
-    /** 作业是否需要走解压队列（PENDING、任一侧为压缩文件、尚未解压完成）。 */
+    /** 内容级判定是否为需解压的压缩输入：后缀符合 *.gz[.9位数字] 且文件头魔数为 gzip。 */
+    private static boolean isCompressedSource(String path) {
+        return path != null && isGzipName(base(path)) && Encoding.isGzip(Path.of(path));
+    }
+
+    /** 作业是否需要走解压队列（PENDING、任一侧为真实 gzip 压缩文件、尚未解压完成）。 */
     public boolean shouldExtract(JobRecord job) {
         if (job == null || !JobRecord.PENDING.equals(job.status)) return false;
         if (extracted.containsKey(job.id)) return false;
-        return isGzipName(base(job.fileA)) || isGzipName(base(job.fileB));
+        return isCompressedSource(job.fileA) || isCompressedSource(job.fileB);
     }
 
     /** 入队待解压（幂等）。 */
@@ -124,7 +130,7 @@ public final class ExtractService implements AutoCloseable {
     /** 运行时输入解析：压缩侧返回解压产物路径（缺失时兜底同步解压），普通侧原样返回。 */
     public Path resolveInput(JobRecord job, String path) {
         if (path == null) return null;
-        if (!isGzipName(base(path))) return Path.of(path);
+        if (!isCompressedSource(path)) return Path.of(path);
         Path target = targetFor(job, path);
         if (!Files.isRegularFile(target)) {
             try {
@@ -196,16 +202,16 @@ public final class ExtractService implements AutoCloseable {
         } catch (RuntimeException ignored) {
         }
         String la = base(job.fileA), lb = base(job.fileB);
-        String logical = isGzipName(la) ? logicalName(la)
-                : isGzipName(lb) ? logicalName(lb) : la;
+        boolean ca = isCompressedSource(job.fileA), cb = isCompressedSource(job.fileB);
+        String logical = ca ? logicalName(la) : cb ? logicalName(lb) : la;
         return new Group(pri, logical, job,
-                isGzipName(la) ? versions(job.fileA) : List.of(),
+                ca ? versions(job.fileA) : List.of(),
                 targetFor(job, job.fileA),
-                isGzipName(lb) ? versions(job.fileB) : List.of(),
+                cb ? versions(job.fileB) : List.of(),
                 targetFor(job, job.fileB));
     }
 
-    /** 同逻辑名全部版本（同目录，文件名升序——最新版本最后解压覆盖生效）。 */
+    /** 同逻辑名全部真实 gzip 版本（后缀带 .gz 但魔数非 gzip 的普通文本混入目录时绝不并入解压）。 */
     private List<Path> versions(String anySource) {
         Path p = Path.of(anySource);
         String logical = logicalName(p.getFileName().toString());
@@ -213,7 +219,8 @@ public final class ExtractService implements AutoCloseable {
         try (var ds = Files.newDirectoryStream(p.getParent())) {
             for (Path f : ds) {
                 String n = f.getFileName().toString();
-                if (Files.isRegularFile(f) && isGzipName(n) && logicalName(n).equals(logical)) out.add(f);
+                if (Files.isRegularFile(f) && isGzipName(n) && logicalName(n).equals(logical)
+                        && Encoding.isGzip(f)) out.add(f);
             }
         } catch (IOException ignored) {
         }
@@ -321,7 +328,7 @@ public final class ExtractService implements AutoCloseable {
     private Path targetFor(JobRecord job, String path) {
         String side = path != null && path.equals(job.fileB) ? "B" : "A";
         String name = base(path);
-        String logical = isGzipName(name) ? logicalName(name) : name;
+        String logical = path != null && isCompressedSource(path) ? logicalName(name) : name;
         return extractRoot().resolve(job.batchId == null ? "standalone" : job.batchId)
                 .resolve(side).resolve(job.id).resolve(logical);
     }

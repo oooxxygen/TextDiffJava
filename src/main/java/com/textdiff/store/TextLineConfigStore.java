@@ -52,7 +52,7 @@ public final class TextLineConfigStore implements AutoCloseable {
     public synchronized TextLineSavedConfig save(TextLineSavedConfig c) {
         TextLineSavedConfig fixed = new TextLineSavedConfig(c.nickname(), c.groupName(), c.fileRegex(),
                 c.keyPositions(), c.encodingA(), c.encodingB(), c.sourceA(), c.sourceB(),
-                c.label(), System.currentTimeMillis() / 1000);
+                c.label(), System.currentTimeMillis() / 1000, c.join());
         byNick.put(fixed.nickname(), fixed);
         persist();
         return fixed;

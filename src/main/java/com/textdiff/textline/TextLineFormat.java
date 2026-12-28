@@ -1,8 +1,9 @@
 package com.textdiff.textline;
 
+import com.textdiff.custom.CustomFormatPayloads;
+import com.textdiff.engine.JoinConfig;
 import com.textdiff.store.Json;
 
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -11,16 +12,24 @@ import java.util.Map;
  * 普通文本比对配置：主键 = 每行指定字符位置区间（1-based，行首为 1）提取的字符串，
  * 未配置区间时整行作主键；配对后对整行数据逐字核对。
  *
- * 区间格式：{@code "3-5"}（第 3~5 位）、{@code "7"}（等价 7-7）、多区间逗号分隔
- * {@code "1-3,8-10"}（各段提取值用内部连接符拼接，展示时显示为冒号）。
- * 配置以 JSON 存于作业 configLine，跨重启可解析；命名配置经 TextLineConfigStore 复用。
+ * 可选 {@code join}（文本连接对比）：以行主键 key 分别在 A/B 侧外联目录按命名规则匹配外联文本，
+ * 把补充栏位作为原文行下方的新行追加展示（差异只高亮，不改行状态与统计）。
  */
-public record TextLineFormat(String keyPositions, String encodingA, String encodingB) {
+public record TextLineFormat(String keyPositions, String encodingA, String encodingB,
+                             JoinConfig join) {
 
+    /** 3 参兼容构造（不启用关联）。 */
     public TextLineFormat(String keyPositions, String encodingA, String encodingB) {
-        this.keyPositions = keyPositions == null ? "" : keyPositions.strip();
-        this.encodingA = enc(encodingA);
-        this.encodingB = enc(encodingB);
+        this(keyPositions, encodingA, encodingB, null);
+    }
+
+    public TextLineFormat {
+        keyPositions = keyPositions == null ? "" : keyPositions.strip();
+        encodingA = enc(encodingA);
+        encodingB = enc(encodingB);
+        if (join != null && join.custom()) {
+            throw new IllegalArgumentException("普通文本比对的关联配置模式无效（不应包含段提取式）");
+        }
     }
 
     private static String enc(String v) {
@@ -32,10 +41,9 @@ public record TextLineFormat(String keyPositions, String encodingA, String encod
         return parseRanges(keyPositions);
     }
 
-    /** 区间解析：空/全空白 = 整行作键（返回空数组）；语法非法抛 IllegalArgumentException。 */
     static int[][] parseRanges(String spec) {
         if (spec == null || spec.isBlank()) return new int[0][];
-        List<int[]> out = new ArrayList<>();
+        List<int[]> out = new java.util.ArrayList<>();
         for (String part : spec.split("[,，]")) {
             String t = part.strip();
             if (t.isEmpty()) continue;
@@ -55,13 +63,16 @@ public record TextLineFormat(String keyPositions, String encodingA, String encod
 
     /** 编译并校验（非法区间抛出）；返回自身便于链式构造。 */
     public TextLineFormat validated() {
-        ranges(); // 触发区间语法校验
+        ranges();
         return this;
     }
 
-    /** 构造入口（Controller/前端提交用）：立即校验主键区间语法。 */
     public static TextLineFormat of(String keyPositions, String encodingA, String encodingB) {
-        return new TextLineFormat(keyPositions, encodingA, encodingB).validated();
+        return of(keyPositions, encodingA, encodingB, null);
+    }
+
+    public static TextLineFormat of(String keyPositions, String encodingA, String encodingB, JoinConfig join) {
+        return new TextLineFormat(keyPositions, encodingA, encodingB, join).validated();
     }
 
     public boolean wholeLineKey() {
@@ -82,35 +93,35 @@ public record TextLineFormat(String keyPositions, String encodingA, String encod
         return sb.toString();
     }
 
-    /** configLine 编解码（JSON，键 keypos/enca/encb；fromConfigLine 忽略 srca/srcb 等附加键）。 */
+    /** configLine 编解码（JSON，键 keypos/enca/encb + 可选扁平 join_*；fromConfigLine 忽略 srca/srcb 等附加键）。 */
     public String toConfigLine() {
         return toConfigLine(null, null);
     }
 
-    /** 带 A/B 来源命名的 configLine：值非空且非默认侧名才写入（供批次总结/结果页沿用命名）。 */
     public String toConfigLine(String srca, String srcb) {
-        Map<String, String> m = new LinkedHashMap<>();
+        Map<String, Object> m = new LinkedHashMap<>();
         m.put("keypos", keyPositions);
         m.put("enca", encodingA);
         m.put("encb", encodingB);
         if (srca != null && !srca.isBlank() && !srca.strip().equals("A")) m.put("srca", srca.strip());
         if (srcb != null && !srcb.isBlank() && !srcb.strip().equals("B")) m.put("srcb", srcb.strip());
+        CustomFormatPayloads.appendJoinJson(m, join);
         return Json.write(m);
     }
 
     public static TextLineFormat fromConfigLine(String line) {
         if (line == null || line.isBlank()) return null;
         try {
-            @SuppressWarnings("unchecked")
-            Map<String, String> m = Json.read(line, Map.class);
-            return new TextLineFormat(str(m, "keypos"), str(m, "enca"), str(m, "encb"));
+            Map<String, Object> m = Json.read(line, Map.class);
+            return new TextLineFormat(str(m, "keypos"), str(m, "enca"), str(m, "encb"),
+                    CustomFormatPayloads.joinCommonFromBody(m, false));
         } catch (RuntimeException e) {
             return null;
         }
     }
 
-    private static String str(Map<String, String> m, String k) {
-        String v = m.get(k);
-        return v == null ? "" : v;
+    private static String str(Map<String, Object> m, String k) {
+        Object v = m.get(k);
+        return v == null ? "" : v.toString();
     }
 }

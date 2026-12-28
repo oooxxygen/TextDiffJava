@@ -43,12 +43,20 @@ public final class DiffDetailExcel {
                              Map<Integer, com.textdiff.store.DiscardField> monitor) {
         CompareConfig cfg = ExportAssembler.compareConfig(job);
         List<com.textdiff.store.JobMeta.DynCol> dyn = ExportAssembler.dynCols(job);
+        com.textdiff.store.JobMeta.Join join = null;
+        try {
+            com.textdiff.store.JobMeta meta = job.resultDir == null || job.resultDir.isBlank()
+                    ? null : ResultFiles.readMeta(Path.of(job.resultDir));
+            join = meta == null ? null : meta.join;
+        } catch (RuntimeException ignored) {
+            // 无/坏 meta.json → 按无关联导出
+        }
         try (SXSSFWorkbook wb = new SXSSFWorkbook(200)) {
             CellStyle head = headStyle(wb);
             CellStyle wrap = wb.createCellStyle();
             wrap.setWrapText(true);
-            sheetOverview(wb, head, wrap, job, cfg);
-            sheetDetail(wb, job, filter, cfg, dyn, monitor);
+            sheetOverview(wb, head, wrap, job, cfg, join);
+            sheetDetail(wb, job, filter, cfg, dyn, monitor, join);
             if (out.getParent() != null) Files.createDirectories(out.getParent());
             try (var fos = new java.io.FileOutputStream(out.toFile())) {
                 wb.write(fos);
@@ -63,7 +71,8 @@ public final class DiffDetailExcel {
     // ---- Sheet1 总览：配置 / 时间 / 数量对比 / 头部字段对照 / 差异栏位分布 ----
 
     private static void sheetOverview(SXSSFWorkbook wb, CellStyle head, CellStyle wrap,
-                                      JobRecord job, CompareConfig cfg) throws IOException {
+                                      JobRecord job, CompareConfig cfg,
+                                      com.textdiff.store.JobMeta.Join join) throws IOException {
         SXSSFSheet sheet = wb.createSheet("总览");
         sheet.setColumnWidth(0, 30 * 256);
         sheet.setColumnWidth(1, 110 * 256);
@@ -79,6 +88,37 @@ public final class DiffDetailExcel {
         r = kv(sheet, r, "触发时间", ts(job.startedAt));
         r = kv(sheet, r, "完成时间", ts(job.finishedAt));
         r = kv(sheet, r, "耗时", dur(job.startedAt, job.finishedAt));
+
+        if (join != null) {
+            r = section(sheet, r, "文本连接对比（外联补充）", head);
+            r = kv(sheet, r, "命名规则", join.filePattern == null ? "" : join.filePattern);
+            r = kv(sheet, r, "外联目录A / 目录B",
+                    (join.dirA == null || join.dirA.isBlank() ? "（默认各侧源目录）" : join.dirA) + " / "
+                            + (join.dirB == null || join.dirB.isBlank() ? "（默认各侧源目录）" : join.dirB));
+            r = kv(sheet, r, "标签", join.label == null || join.label.isBlank() ? "（无）" : join.label);
+            r = kv(sheet, r, "模式", "custom".equals(join.mode) ? "自定义格式对比"
+                    : "textline".equals(join.mode) ? "普通文本比对" : "标准对比");
+            if ("custom".equals(join.mode)) {
+                r = kv(sheet, r, "关联键提取式", join.keyPattern == null || join.keyPattern.isEmpty() ? "（回退段主键）" : join.keyPattern);
+                r = kv(sheet, r, "61 场次关联键提取式",
+                        join.scene61KeyPattern == null || join.scene61KeyPattern.isEmpty() ? "（回退场次排序键）" : join.scene61KeyPattern);
+            } else {
+                r = kv(sheet, r, "关联键栏位", join.keyColumns == null || join.keyColumns.isEmpty()
+                        ? "（默认主键/行键）" : seqStr(join.keyColumns));
+            }
+            r = kv(sheet, r, "外联内键栏位", join.targetKeyColumns == null || join.targetKeyColumns.isEmpty()
+                    ? "（不按内键过滤）" : seqStr(join.targetKeyColumns));
+            List<String> fheads = CsvExporter.joinHeaders(join);
+            r = kv(sheet, r, "取数列", "列 " + seqStr(join.fetchColumns) + "：" + String.join("、", fheads));
+            r = kv(sheet, r, "参与行数", join.total);
+            r = kv(sheet, r, "A侧 命中/未命中", join.aHit + " / " + join.aMiss);
+            r = kv(sheet, r, "B侧 命中/未命中", join.bHit + " / " + join.bMiss);
+            r = kv(sheet, r, "多行告警行数（已取首条）", join.multiRows);
+            r = kv(sheet, r, "外联补充差异行数（仅高亮，不计入差异统计）", join.diffHighlightRows);
+            if (join.error != null && !join.error.isBlank()) {
+                r = kv(sheet, r, wrap, "关联告警", join.error);
+            }
+        }
 
         r = section(sheet, r, "数量对比", head);
         if (s != null) {
@@ -159,17 +199,21 @@ public final class DiffDetailExcel {
     private static void sheetDetail(SXSSFWorkbook wb, JobRecord job,
                                     java.util.function.Predicate<RowDiff> filter,
                                     CompareConfig cfg, List<com.textdiff.store.JobMeta.DynCol> dyn,
-                                    Map<Integer, com.textdiff.store.DiscardField> monitor) throws IOException {
+                                    Map<Integer, com.textdiff.store.DiscardField> monitor,
+                                    com.textdiff.store.JobMeta.Join join) throws IOException {
         SXSSFSheet sheet = wb.createSheet("差异记录详情");
         boolean cond = cfg.condEnabled();
         sheet.setColumnWidth(0, 40 * 256);
         sheet.setColumnWidth(1, 20 * 256);
         if (cond) sheet.setColumnWidth(2, 14 * 256);
-        sheet.setColumnWidth(cond ? 3 : 2, 120 * 256);
+        int detailCol = (cond ? 3 : 2);
+        sheet.setColumnWidth(detailCol, 120 * 256);
+        if (join != null) sheet.setColumnWidth(detailCol + 1, 50 * 256);
         Row hr = sheet.createRow(0);
-        String[] headers = cond ? new String[]{"键值", "状态", "对比规则", "差异明细"}
-                : new String[]{"键值", "状态", "差异明细"};
-        for (int i = 0; i < headers.length; i++) hr.createCell(i).setCellValue(headers[i]);
+        String[] headers = cond ? new String[]{"键值", "状态", "对比规则", "差异明细", "外联差异"}
+                : new String[]{"键值", "状态", "差异明细", "外联差异"};
+        int headerCount = join != null ? headers.length : headers.length - 1;
+        for (int i = 0; i < headerCount; i++) hr.createCell(i).setCellValue(headers[i]);
         int[] r = {1};
         try (var stream = ResultFiles.stream(Path.of(job.resultDir).resolve(ResultFiles.RESULT_JSONL))) {
             stream.filter(filter).forEach(row -> {
@@ -181,7 +225,8 @@ public final class DiffDetailExcel {
                 row0.createCell(ci++).setCellValue(parts[0]);
                 row0.createCell(ci++).setCellValue(parts[1]);
                 if (cond) row0.createCell(ci++).setCellValue(CsvExporter.condBadge(row.cond, cfg));
-                row0.createCell(ci).setCellValue(parts[2]);
+                row0.createCell(ci++).setCellValue(parts[2]);
+                if (join != null) row0.createCell(ci).setCellValue(CsvExporter.linkDiffDetail(row, join));
             });
         }
     }

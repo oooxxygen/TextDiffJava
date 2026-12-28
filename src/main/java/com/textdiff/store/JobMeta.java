@@ -33,6 +33,18 @@ public final class JobMeta {
     /** 三分区 + trailer 行数计数（result.jsonl 写入时统计）。 */
     public long zoneEqual, zoneDiff, zoneUnmatched, zoneTrailer;
 
+    /** 关联文本补充取数信息（未配置关联为 null）。 */
+    public Join join;
+
+    /** 双向文本连接对比配置回显与两侧关联统计（mode=standard|custom|textline；差异只高亮不计数）。 */
+    public static final class Join {
+        public String mode, dirA, dirB, filePattern, label, error;
+        public List<Integer> keyColumns, targetKeyColumns, fetchColumns;
+        public String keyPattern, scene61KeyPattern;
+        public List<String> fetchNames;
+        public long total, aHit, aMiss, bHit, bMiss, multiRows, diffHighlightRows;
+    }
+
     /** 重复键条目（键值 + 第 2 次及以后出现次数）。 */
     public static final class DupKey {
         public String key;

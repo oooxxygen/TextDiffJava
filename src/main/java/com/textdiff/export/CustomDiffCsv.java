@@ -3,6 +3,7 @@ package com.textdiff.export;
 import com.textdiff.custom.CustomCompareEngine;
 import com.textdiff.engine.RowDiff;
 import com.textdiff.engine.Status;
+import com.textdiff.store.JobMeta;
 
 import java.io.BufferedWriter;
 import java.io.IOException;
@@ -22,6 +23,11 @@ public final class CustomDiffCsv {
     private CustomDiffCsv() {}
 
     public static void write(Path file, List<RowDiff> rows) {
+        write(file, rows, null);
+    }
+
+    /** join 参数保留兼容；补充内容已作为段尾新行包含在 aCols/bCols 内，单列拼接「关联补充」已移除。 */
+    public static void write(Path file, List<RowDiff> rows, JobMeta.Join join) {
         try (BufferedWriter w = newBomWriter(file)) {
             w.write("状态,对比范围,主键,段内行号,A内容,B内容\r\n");
             for (RowDiff r : rows) {
@@ -47,6 +53,22 @@ public final class CustomDiffCsv {
                 } else if (Status.DIFF.equals(r.status)) {
                     for (int col : r.diffCols) {
                         w.write("diff,");
+                        w.write(scope);
+                        w.write(',');
+                        w.write(escape(r.key));
+                        w.write(',');
+                        w.write(String.valueOf(col + 1));
+                        w.write(',');
+                        w.write(escape(colAt(r.aCols, col)));
+                        w.write(',');
+                        w.write(escape(colAt(r.bCols, col)));
+                        w.write("\r\n");
+                    }
+                }
+                // 外联补充差异：独立标注「外联差异」（不影响原行状态与差异计数），写两侧补充原值
+                if (r.link != null && r.link.diffCols().length > 0) {
+                    for (int col : r.link.diffCols()) {
+                        w.write("外联差异,");
                         w.write(scope);
                         w.write(',');
                         w.write(escape(r.key));

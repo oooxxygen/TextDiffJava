@@ -96,6 +96,20 @@ public final class Encoding {
      * 按行流式解码：通用换行（\r\n / \r / \n 统一切行）、去行尾换行、解码错误用替换字符。
      * 返回的 Stream 持有底层 Reader，<b>必须 try-with-resources 关闭</b>。
      */
+    /**
+     * 标准 gzip 魔数探测（文件头两字节 1F 8B），不依赖文件名后缀：
+     * 防止 01A1040D.sz1.gz.202609291 这类“后缀带 gz 但内容实为普通文本”被误当压缩文件解压或去后缀。
+     */
+    public static boolean isGzip(Path path) {
+        if (path == null) return false;
+        try (InputStream in = Files.newInputStream(path)) {
+            byte[] b = in.readNBytes(2);
+            return b.length == 2 && (b[0] & 0xFF) == 0x1F && (b[1] & 0xFF) == 0x8B;
+        } catch (IOException | RuntimeException e) {
+            return false;
+        }
+    }
+
     public static Stream<String> iterLines(Path path, String encoding, String delimiter) throws IOException {
         String resolved = resolveEncoding(path, encoding, delimiter);
         InputStream in = Files.newInputStream(path);

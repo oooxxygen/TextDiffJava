@@ -159,7 +159,7 @@ public final class TextLineCompareService implements AutoCloseable {
         List<JobRecord> jobs = new ArrayList<>();
         for (String[] p : pairs) {
             TextLineSavedConfig c = nameToCfg.get(p[0]);
-            TextLineFormat cfg = new TextLineFormat(c.keyPositions(), c.encodingA(), c.encodingB());
+            TextLineFormat cfg = new TextLineFormat(c.keyPositions(), c.encodingA(), c.encodingB(), c.join());
             String configLine = cfg.toConfigLine(c.sourceA(), c.sourceB());
             JobRecord job = new JobRecord(newId(), batch.id,
                     p[0] + " · 整行比对", configLine, p[1], p[2],
@@ -271,13 +271,15 @@ public final class TextLineCompareService implements AutoCloseable {
         return out;
     }
 
+    /** 真压缩文件：后缀符合 *.gz[.9位数字] 且魔数为 1F 8B（伪后缀普通文本按普通文件处理）。 */
     private static boolean isGz(Path p) {
-        return ExtractService.isGzipName(p.getFileName().toString());
+        return ExtractService.isGzipName(p.getFileName().toString()) && Encoding.isGzip(p);
     }
 
     private static String logicalOf(Path p) {
         String n = p.getFileName().toString();
-        return ExtractService.isGzipName(n) ? ExtractService.logicalName(n) : n;
+        if (!ExtractService.isGzipName(n)) return n;
+        return isGz(p) ? ExtractService.logicalName(n) : n;
     }
 
     public synchronized void submit(JobRecord job) {
@@ -308,12 +310,23 @@ public final class TextLineCompareService implements AutoCloseable {
 
             TextLineCompareEngine.Result result = TextLineCompareEngine.compare(la, lb, cfg);
 
+            List<RowDiff> rows = result.rows();
+            JobMeta.Join joinMeta = null;
+            if (cfg.join() != null && cfg.join().enabled()) {
+                List<String> names = com.textdiff.engine.JoinEnricher.fetchNames(null,
+                        cfg.join().filePattern(), cfg.join().fetchColumns().size());
+                var br = com.textdiff.engine.JoinEnricher.runTextLine(rows, cfg.join(),
+                        Path.of(job.fileA), Path.of(job.fileB), dir.resolve("join-tmp"), names);
+                rows = br.rows();
+                joinMeta = br.meta();
+            }
             ResultFiles.JsonlSink sink = ResultFiles.JsonlSink.create(dir.resolve(ResultFiles.RESULT_JSONL));
             try (sink) {
-                for (RowDiff r : result.rows()) sink.addRow(r);
+                for (RowDiff r : rows) sink.addRow(r);
             }
             writeJson(dir.resolve(SUMMARY_JSON), result.summary());
             JobMeta meta = ResultFiles.buildMeta(job, encA, encB, null);
+            meta.join = joinMeta;
             meta.totalA = result.summary().totalA;
             meta.totalB = result.summary().totalB;
             meta.equal = result.summary().equal;
@@ -386,6 +399,14 @@ public final class TextLineCompareService implements AutoCloseable {
         String[] src = srcNames(job.configLine);
         out.put("source_a", src[0]);
         out.put("source_b", src[1]);
+        TextLineFormat f = TextLineFormat.fromConfigLine(job.configLine);
+        out.put("key_positions", f != null ? f.keyPositions() : "");
+        out.putAll(com.textdiff.custom.CustomFormatPayloads.joinEcho(f != null ? f.join() : null));
+        JobMeta meta = null;
+        try {
+            meta = ResultFiles.readMeta(Path.of(job.resultDir));
+        } catch (RuntimeException ignored) {}
+        out.put("join_meta", meta != null ? meta.join : null);
         return out;
     }
 

@@ -295,7 +295,8 @@ public final class SplitManager implements AutoCloseable {
         if (lower.endsWith(".tar.gz") || lower.endsWith(".tgz")) {
             throw new IOException("暂不支持 tar 归档拆分: " + name);
         }
-        if (ExtractService.isGzipName(name) || magicGz(src)) {
+        // 仅以标准魔数 1F 8B 确认压缩文件（文件名带 .gz 但内容实为普通文本时走下方普通文本分支）
+        if (magicGz(src)) {
             Path staged = stage.resolve("gz_" + seq + "_" + sanitize(ExtractService.logicalName(name)) + ".txt");
             gunzip(src, staged);
             return new SourcePlan(Kind.GZ, List.of(new Sub(staged, null, true, false)));

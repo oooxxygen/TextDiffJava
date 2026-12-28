@@ -275,15 +275,16 @@ public final class ResultFiles {
      */
     @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
     record RowDto(String key, String status, String section, String[] aCols, String[] bCols, int[] diffCols,
-                  String aRaw, String bRaw, List<com.textdiff.engine.DynExpand.Val> dyn, Integer cond) {
+                  String aRaw, String bRaw, List<com.textdiff.engine.DynExpand.Val> dyn, Integer cond,
+                  RowDiff.Sup sup, RowDiff.Link link) {
         static RowDto of(RowDiff r) {
             return new RowDto(r.key, r.status, r.section, r.aCols, r.bCols, r.diffCols, r.aRaw, r.bRaw, r.dyn,
-                    r.cond >= 0 ? r.cond : null);
+                    r.cond >= 0 ? r.cond : null, r.sup, r.link);
         }
 
         RowDiff toRowDiff() {
             return new RowDiff(key, status, section, aCols, bCols, diffCols, aRaw, bRaw, dyn,
-                    cond == null ? -1 : cond);
+                    cond == null ? -1 : cond, sup, link);
         }
     }
 

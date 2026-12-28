@@ -445,7 +445,8 @@ public final class JobManager implements AutoCloseable {
         java.util.Map<String, List<Path>> out = new java.util.TreeMap<>();
         for (Path p : dir.files()) {
             String n = p.getFileName().toString();
-            if (!ExtractService.isGzipName(n)) continue;
+            // 后缀含 gz 但内容非 gzip 的普通文本按普通文件名配对，不进压缩组、不剥后缀
+            if (!ExtractService.isGzipName(n) || !com.textdiff.engine.Encoding.isGzip(p)) continue;
             String logical = ExtractService.logicalName(n);
             if (!matcher.matches(Path.of(logical))) continue;
             out.computeIfAbsent(logical, k -> new ArrayList<>()).add(p); // DirList 已按文件名升序
@@ -646,11 +647,23 @@ public final class JobManager implements AutoCloseable {
                     incr = com.textdiff.engine.IncrFilter.apply(inputA, inputB, cfg, incrConds, dir.resolve("tmp"));
                     job.incrState = incr.aAfter() == 0 && incr.bAfter() == 0 ? "增量-空文本" : "增量";
                 }
+                // 双向文本连接对比（可选）：两侧各自按目录+命名规则链接外联文本，补充列追加在原文之后，
+                // 差异只记 link.diffCols 供高亮，绝不改变 status / diffCols / Summary / 分区计数
+                com.textdiff.engine.JoinEnricher.LinkSession linkSession = null;
+                if (cfg.join != null && cfg.join.enabled()) {
+                    List<String> joinNames = com.textdiff.engine.JoinEnricher.fetchNames(
+                            fieldMaps, cfg.join.filePattern(), cfg.join.fetchColumns().size());
+                    linkSession = com.textdiff.engine.JoinEnricher.openStandard(
+                            sink, cfg.join, cfg, Path.of(job.fileA), Path.of(job.fileB),
+                            dir.resolve("join-tmp"), joinNames);
+                }
+                com.textdiff.engine.ResultSink effective = linkSession == null ? sink : linkSession;
+                final com.textdiff.engine.JoinEnricher.LinkSession linkRef = linkSession;
                 try {
                     CompareOutcome outcome = Comparator.compareFiles(
                             incr != null ? incr.filteredA() : inputA,
                             incr != null ? incr.filteredB() : inputB,
-                            cfg, sink, inMemoryBudget(), dir.resolve("tmp"), transA, transB,
+                            cfg, effective, inMemoryBudget(), dir.resolve("tmp"), transA, transB,
                             dynSpecs, cfg.omitSubLabels());
                     Summary s = outcome.summary();
                     // 统计快照落作业记录：列表/批次视图不再逐作业读 meta.json（前端轮询与批次页的主要磁盘开销）
@@ -674,8 +687,10 @@ public final class JobManager implements AutoCloseable {
                                 incrConds, incr.aBefore(), incr.aAfter(), incr.bBefore(), incr.bAfter());
                     }
                     if (!dynWarnings.isEmpty()) meta.dynWarnings = dynWarnings;
+                    if (linkRef != null) meta.join = linkRef.meta();
                     ResultFiles.writeMeta(dir, meta);
                 } finally {
+                    if (linkRef != null) linkRef.close();
                     com.textdiff.engine.IncrFilter.cleanup(incr); // 过滤产物即用即删
                 }
             }

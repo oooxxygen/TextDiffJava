@@ -7,10 +7,12 @@ import com.textdiff.store.JobRecord;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.zip.GZIPOutputStream;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -23,6 +25,12 @@ class CreateBatchAsyncTest {
         Files.createDirectories(dir.resolve("b"));
         Files.writeString(dir.resolve("a").resolve(name), a);
         Files.writeString(dir.resolve("b").resolve(name), b);
+    }
+
+    private static void gzWrite(Path file, String content) throws Exception {
+        try (GZIPOutputStream out = new GZIPOutputStream(Files.newOutputStream(file))) {
+            out.write(content.getBytes(StandardCharsets.UTF_8));
+        }
     }
 
     @Test
@@ -91,10 +99,10 @@ class CreateBatchAsyncTest {
             Files.writeString(dir.resolve("a").resolve("rep" + i + ".txt"), "k | " + i + "\n");
             Files.writeString(dir.resolve("b").resolve("rep" + i + ".txt"), "k | " + i + "\n");
         }
-        Files.writeString(dir.resolve("a").resolve("gz1.txt.gz"), "k | 1\n");
-        Files.writeString(dir.resolve("a").resolve("gz2.txt.gz.202601011"), "k | 2\n");
-        Files.writeString(dir.resolve("b").resolve("gz1.txt.gz"), "k | 1\n");
-        Files.writeString(dir.resolve("b").resolve("gz2.txt.gz.202601011"), "k | 2\n");
+        gzWrite(dir.resolve("a").resolve("gz1.txt.gz"), "k | 1\n");
+        gzWrite(dir.resolve("a").resolve("gz2.txt.gz.202601011"), "k | 2\n");
+        gzWrite(dir.resolve("b").resolve("gz1.txt.gz"), "k | 1\n");
+        gzWrite(dir.resolve("b").resolve("gz2.txt.gz.202601011"), "k | 2\n");
         try (DualJobStore store = new DualJobStore(dir.resolve("store"), false);
              JobManager mgr = new JobManager(store, dir.resolve("results"), EngineConfig.defaults())) {
             var preview = mgr.previewPairs(dir.resolve("a"), dir.resolve("b"),

@@ -3,6 +3,7 @@ package com.textdiff.export;
 import com.textdiff.engine.CompareConfig;
 import com.textdiff.engine.RowDiff;
 import com.textdiff.engine.Status;
+import com.textdiff.store.JobMeta;
 
 import java.io.BufferedWriter;
 import java.io.IOException;
@@ -145,10 +146,21 @@ public final class CsvExporter {
     /** 全量 CSV 表头（CTIS 版）：真实列后追加虚拟子列（完整列名，单栏位不再区分 A/B）。 */
     public static void writeFullHeader(BufferedWriter w, List<String> colNames, int width,
                                        List<com.textdiff.store.JobMeta.DynCol> dyn) throws IOException {
+        writeFullHeader(w, colNames, width, dyn, null);
+    }
+
+    /** 全量 CSV 表头：补充列已原生追加在 aCols/bCols 末尾（width 含这 K 个槽位），表头直接对应渲染。 */
+    public static void writeFullHeader(BufferedWriter w, List<String> colNames, int width,
+                                       List<com.textdiff.store.JobMeta.DynCol> dyn, JobMeta.Join join)
+            throws IOException {
         List<String> names = colNames == null ? List.of() : colNames;
+        List<String> lh = joinHeaders(join);
+        int k = lh.size();
+        int linkStart = k > 0 ? Math.max(0, width - k) : width;
         w.write("键值,状态,差异栏位");
         for (int i = 0; i < width; i++) {
-            w.write("," + escape(colHeader(names, i)));
+            String h = i >= linkStart ? lh.get(i - linkStart) : colHeader(names, i);
+            w.write("," + escape(h));
         }
         if (dyn != null) {
             for (com.textdiff.store.JobMeta.DynCol d : dyn) {
@@ -156,6 +168,47 @@ public final class CsvExporter {
             }
         }
         w.write("\r\n");
+    }
+
+    /** 关联取数列的表头名：关联·fetchNames[i]（空/缺省回退 栏位<1-based 列号>）。 */
+    public static List<String> joinHeaders(JobMeta.Join join) {
+        if (join == null) return List.of();
+        int n = join.fetchColumns == null ? 0 : join.fetchColumns.size();
+        List<String> out = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            String name = join.fetchNames != null && i < join.fetchNames.size() && join.fetchNames.get(i) != null
+                    && !join.fetchNames.get(i).isBlank() ? join.fetchNames.get(i) : null;
+            if (name == null) {
+                int col = i < (join.fetchColumns == null ? 0 : join.fetchColumns.size()) ? join.fetchColumns.get(i) : i + 1;
+                name = "栏位" + col;
+            }
+            out.add("关联·" + name);
+        }
+        return out;
+    }
+
+    /**
+     * 外联补充差异明细（只读提示，不改变原差异明细/状态/计数）：
+     * 对 link.diffCols 中的位置列出补充栏位名与两侧值。
+     */
+    public static String linkDiffDetail(RowDiff r, JobMeta.Join join) {
+        if (r == null || r.link == null || r.link.diffCols().length == 0) return "";
+        int k = join != null && join.fetchColumns != null ? join.fetchColumns.size() : 0;
+        int aLen = r.aCols != null ? r.aCols.length : 0;
+        int bLen = r.bCols != null ? r.bCols.length : 0;
+        int base = k > 0 ? Math.max(0, Math.max(aLen, bLen) - k) : 0;
+        List<String> names = joinHeaders(join);
+        List<String> parts = new ArrayList<>();
+        for (int idx : r.link.diffCols()) {
+            int local = idx - base;
+            String name;
+            if (local >= 0 && local < names.size()) name = names.get(local).substring("关联·".length());
+            else name = "补充列" + (local + 1);
+            String av = r.aCols != null && idx < r.aCols.length ? r.aCols[idx] : "";
+            String bv = r.bCols != null && idx < r.bCols.length ? r.bCols[idx] : "";
+            parts.add(name + " [A=" + av + ", B=" + bv + "]");
+        }
+        return String.join("; ", parts);
     }
 
     /** 全量导出单栏位表头：field 表字段名 + 1-based 列序号（DATA(28)）；无名回退 栏位N。 */
@@ -206,15 +259,27 @@ public final class CsvExporter {
     public static void writeFullRow(BufferedWriter w, RowDiff r, List<String> colNames, int width,
                                     List<com.textdiff.store.JobMeta.DynCol> dyn, String srcA, String srcB,
                                     CompareConfig cfg) throws IOException {
+        writeFullRow(w, r, colNames, width, dyn, srcA, srcB, cfg, null);
+    }
+
+    /** 全量 CSV 单行（关联补充版）：末尾追加每取数列一格；仅 merged 或 A 侧行取数，B 侧差异行留空。 */
+    public static void writeFullRow(BufferedWriter w, RowDiff r, List<String> colNames, int width,
+                                    List<com.textdiff.store.JobMeta.DynCol> dyn, String srcA, String srcB,
+                                    CompareConfig cfg, JobMeta.Join join) throws IOException {
         boolean cond = cfg != null && cfg.condEnabled();
         List<String> names = colNames == null ? List.of() : colNames;
-        boolean twoSided = Status.DIFF.equals(r.status) && r.diffCols != null && r.diffCols.length > 0;
-        if (!twoSided) {
+        boolean origDiff = Status.DIFF.equals(r.status) && r.diffCols != null && r.diffCols.length > 0;
+        // BUG1 修正：equal 行若两侧在跳过栏位（非比较列）取值不同，不能再合并成一行取 A 值，
+        // 必须输出 A/B 两行各自真实值（状态仍写「完全匹配·来源A/B」，不改写结论）。
+        boolean equalSideDiff = !origDiff && Status.EQUAL.equals(r.status) && hasRawSideDiff(r);
+        boolean linkOnlyDiff = r.link != null && r.link.diffCols().length > 0
+                && r.aCols != null && r.bCols != null;
+        if (!origDiff && !equalSideDiff && !linkOnlyDiff) {
             writeFullSideRow(w, r, names, width, dyn, withCond(r.status, "", srcA, srcB, cond, cfg, r), true, true);
             return;
         }
-        writeFullSideRow(w, r, names, width, dyn, withCond(Status.DIFF, "·" + blankTo(srcA, "A"), srcA, srcB, cond, cfg, r), true, false);
-        writeFullSideRow(w, r, names, width, dyn, withCond(Status.DIFF, "·" + blankTo(srcB, "B"), srcA, srcB, cond, cfg, r), false, false);
+        writeFullSideRow(w, r, names, width, dyn, withCond(r.status, "·" + blankTo(srcA, "A"), srcA, srcB, cond, cfg, r), true, false);
+        writeFullSideRow(w, r, names, width, dyn, withCond(r.status, "·" + blankTo(srcB, "B"), srcA, srcB, cond, cfg, r), false, false);
     }
 
     /** 状态导出名（条件对比详情版）：开启时追加 ｜CONDn（组名：条件），侧别后缀紧随状态词。 */
@@ -224,10 +289,23 @@ public final class CsvExporter {
         return cond ? base + "｜" + condBadge(r.cond, cfg) : base;
     }
 
+    /** equal 行两侧真实列值是否存在差异（跳过栏位差异即为 true）。 */
+    private static boolean hasRawSideDiff(RowDiff r) {
+        if (r.aCols == null || r.bCols == null) return false;
+        int n = Math.max(r.aCols.length, r.bCols.length);
+        for (int i = 0; i < n; i++) {
+            String a = i < r.aCols.length && r.aCols[i] != null ? r.aCols[i] : "";
+            String b = i < r.bCols.length && r.bCols[i] != null ? r.bCols[i] : "";
+            if (!a.equals(b)) return true;
+        }
+        return false;
+    }
+
     /** 全量 CSV 单侧行：merged=非差异行（A 空回退 B，单方存在即存在侧值）；否则严格取 sideA 侧原值。 */
     private static void writeFullSideRow(BufferedWriter w, RowDiff r, List<String> names, int width,
                                          List<com.textdiff.store.JobMeta.DynCol> dyn,
-                                         String statusLabel, boolean sideA, boolean merged) throws IOException {
+                                         String statusLabel, boolean sideA, boolean merged)
+            throws IOException {
         w.write(escape(displayKey(r.key)));
         w.write(',');
         w.write(escape(statusLabel));
@@ -271,8 +349,15 @@ public final class CsvExporter {
     /** 差异 CSV 表头（条件对比版）：开启时在差异栏位列前插入「对比规则」列（仅开启条件对比的作业）。 */
     public static void writeDiffHeader(BufferedWriter w, String srcA, String srcB, boolean condEnabled)
             throws IOException {
+        writeDiffHeader(w, srcA, srcB, condEnabled, null);
+    }
+
+    /** 差异 CSV 表头：末尾「外联差异」为仅展示性提示（不计入差异栏位与行状态）。 */
+    public static void writeDiffHeader(BufferedWriter w, String srcA, String srcB, boolean condEnabled,
+                                       JobMeta.Join join) throws IOException {
         w.write("键值" + (condEnabled ? ",对比规则" : "") + ",栏位号,栏位名,"
-                + blankTo(srcA, "A") + "值," + blankTo(srcB, "B") + "值\r\n");
+                + blankTo(srcA, "A") + "值," + blankTo(srcB, "B") + "值"
+                + (join != null ? ",外联差异" : "") + "\r\n");
     }
 
     // ---- 差异 CSV（整合格式）：一条差异记录一行，全部差异栏位合并进差异明细 ----
@@ -284,7 +369,14 @@ public final class CsvExporter {
 
     /** 差异 CSV（整合版）表头（条件对比版）：开启时状态与差异明细间插入「对比规则」列。 */
     public static void writeDiffRecHeader(BufferedWriter w, boolean condEnabled) throws IOException {
-        w.write("键值,状态" + (condEnabled ? ",对比规则" : "") + ",差异明细\r\n");
+        writeDiffRecHeader(w, condEnabled, null);
+    }
+
+    /** 差异 CSV（整合版）表头：末尾「外联差异」为仅展示性提示。 */
+    public static void writeDiffRecHeader(BufferedWriter w, boolean condEnabled, JobMeta.Join join)
+            throws IOException {
+        w.write("键值,状态" + (condEnabled ? ",对比规则" : "") + ",差异明细"
+                + (join != null ? ",外联差异" : "") + "\r\n");
     }
 
     /**
@@ -317,6 +409,15 @@ public final class CsvExporter {
                                           List<com.textdiff.store.JobMeta.DynCol> dyn,
                                           java.util.Map<Integer, com.textdiff.store.DiscardField> monitor,
                                           String srcA, String srcB, CompareConfig cfg) throws IOException {
+        return writeDiffRecRow(w, r, colNames, dyn, monitor, srcA, srcB, cfg, null);
+    }
+
+    /** 关联补充版：末尾追加 r.sup 的关联补充单元格（无 sup 写空串）。 */
+    public static boolean writeDiffRecRow(BufferedWriter w, RowDiff r, List<String> colNames,
+                                          List<com.textdiff.store.JobMeta.DynCol> dyn,
+                                          java.util.Map<Integer, com.textdiff.store.DiscardField> monitor,
+                                          String srcA, String srcB, CompareConfig cfg, JobMeta.Join join)
+            throws IOException {
         boolean condEnabled = cfg != null && cfg.condEnabled();
         String[] parts = diffRecParts(r, colNames, dyn, monitor, srcA, srcB);
         if (parts == null) return false;
@@ -329,6 +430,10 @@ public final class CsvExporter {
             w.write(",");
         }
         w.write(escape(parts[2]));
+        if (join != null) {
+            w.write(",");
+            w.write(escape(linkDiffDetail(r, join)));
+        }
         w.write("\r\n");
         return true;
     }
@@ -414,6 +519,14 @@ public final class CsvExporter {
     public static boolean writeDiffRow(BufferedWriter w, RowDiff r, List<String> colNames,
                                        List<com.textdiff.store.JobMeta.DynCol> dyn, CompareConfig cfg)
             throws IOException {
+        return writeDiffRow(w, r, colNames, dyn, cfg, null);
+    }
+
+    /** 差异 CSV 单行（关联补充版）：行尾追加「关联补充」单元格。 */
+    public static boolean writeDiffRow(BufferedWriter w, RowDiff r, List<String> colNames,
+                                       List<com.textdiff.store.JobMeta.DynCol> dyn, CompareConfig cfg,
+                                       JobMeta.Join join)
+            throws IOException {
         boolean condEnabled = cfg != null && cfg.condEnabled();
         if (!Status.DIFF.equals(r.status) || r.diffCols == null || r.diffCols.length == 0) return false;
         List<String> names = colNames == null ? List.of() : colNames;
@@ -447,6 +560,10 @@ public final class CsvExporter {
             w.write(escape(excelSafe(a)));
             w.write(',');
             w.write(escape(excelSafe(b)));
+            if (join != null) {
+                w.write(',');
+                w.write(escape(linkDiffDetail(r, join)));
+            }
             w.write("\r\n");
         }
         return true;

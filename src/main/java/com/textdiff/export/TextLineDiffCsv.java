@@ -28,21 +28,30 @@ public final class TextLineDiffCsv {
                     w.write("unmatched_a,");
                     w.write(escape(r.key));
                     w.write(',');
-                    w.write(escape(colAt(r.aCols, 0)));
+                    w.write(escape(colsText(r.aCols)));
                     w.write(",\r\n");
                 } else if (Status.UNMATCHED_B.equals(r.status)) {
                     w.write("unmatched_b,");
                     w.write(escape(r.key));
                     w.write(",,");
-                    w.write(escape(colAt(r.bCols, 0)));
+                    w.write(escape(colsText(r.bCols)));
                     w.write("\r\n");
                 } else if (Status.DIFF.equals(r.status)) {
                     w.write("diff,");
                     w.write(escape(r.key));
                     w.write(',');
-                    w.write(escape(colAt(r.aCols, 0)));
+                    w.write(escape(colsText(r.aCols)));
                     w.write(',');
-                    w.write(escape(colAt(r.bCols, 0)));
+                    w.write(escape(colsText(r.bCols)));
+                    w.write("\r\n");
+                } else if (r.link != null && r.link.diffCols().length > 0) {
+                    // 仅外联补充差异的行保持原文 equal 结论，但仍导出一行以便两侧补充原值可见（不计差异统计）
+                    w.write("equal,");
+                    w.write(escape(r.key));
+                    w.write(',');
+                    w.write(escape(colsText(r.aCols)));
+                    w.write(',');
+                    w.write(escape(colsText(r.bCols)));
                     w.write("\r\n");
                 }
             }
@@ -51,8 +60,8 @@ public final class TextLineDiffCsv {
         }
     }
 
-    private static String colAt(String[] cols, int col) {
-        return cols != null && col < cols.length ? cols[col] : "";
+    private static String colsText(String[] cols) {
+        return cols == null ? "" : String.join("\n", cols);
     }
 
     private static BufferedWriter newBomWriter(Path file) throws IOException {

@@ -66,6 +66,37 @@ class FieldMapEndpointTest {
                 .andExpect(jsonPath("$.columns[0].field_length").value("12"))
                 .andExpect(jsonPath("$.columns[2].field_name").value("币种"))
                 .andExpect(jsonPath("$.ownership_group").value("bocs_dep"));
+
+        // 配置页主键/跳过栏位列名提示：昵称命中 → 文件名通配命中 → 未命中空列表（不 404）
+        mvc.perform(get("/api/configs/column-names").param("nickname", "bocso_it"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.matched_by").value("nickname"))
+                .andExpect(jsonPath("$.report_id").value("bocso_it"))
+                .andExpect(jsonPath("$.names.length()").value(3))
+                .andExpect(jsonPath("$.names[0]").value("客户号"))
+                .andExpect(jsonPath("$.names[2]").value("币种"));
+        mvc.perform(get("/api/configs/column-names")
+                        .param("nickname", "无此昵称").param("file_glob", "bocso_it.txt"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.matched_by").value("file_glob"))
+                .andExpect(jsonPath("$.report_id").value("bocso_it"))
+                .andExpect(jsonPath("$.names.length()").value(3));
+        // 配置通配名含 * ?（路径非法字符）：不抛异常，按通配命中
+        mvc.perform(get("/api/configs/column-names")
+                        .param("nickname", "无此昵称").param("file_glob", "bocso_it*"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.matched_by").value("file_glob"))
+                .andExpect(jsonPath("$.report_id").value("bocso_it"))
+                .andExpect(jsonPath("$.names.length()").value(3));
+        mvc.perform(get("/api/configs/column-names")
+                        .param("nickname", "无此昵称").param("file_glob", "不存在.txt"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.matched_by").isEmpty())
+                .andExpect(jsonPath("$.report_id").isEmpty())
+                .andExpect(jsonPath("$.names.length()").value(0));
+        mvc.perform(get("/api/configs/column-names"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.names.length()").value(0));
     }
 
     @Test

@@ -75,7 +75,7 @@ public final class Comparator {
                     sink.addRow(RowDiff.diff(key, Status.SECTION_TRAILER,
                             new String[]{av}, new String[]{bv}, new int[]{0}));
                 } else {
-                    sink.addRow(RowDiff.equal(key, Status.SECTION_TRAILER, new String[]{av}));
+                    sink.addRow(RowDiff.equal(key, Status.SECTION_TRAILER, new String[]{av}, new String[]{bv}));
                 }
             } else if (inA) {
                 sink.addRow(RowDiff.onlyA(key, Status.SECTION_TRAILER, new String[]{av}));
@@ -181,6 +181,7 @@ public final class Comparator {
         long[] statOnlyA = routed ? new long[nBuckets] : null;
         long[] statOnlyB = routed ? new long[nBuckets] : null;
         boolean spilled = false;
+        boolean trimSpace = config.trimSpace;
 
         // 每桶独立合并索引（A 侧行 + B 键标志位）；堆外预算均摊（64 MiB 下限），超大文件按桶各自溢出
         KeyIndex[] indexes = new KeyIndex[nBuckets];
@@ -196,11 +197,12 @@ public final class Comparator {
                 for (java.util.Iterator<String[]> it = rowsA.iterator(); it.hasNext(); ) {
                     String[] cols = it.next();
                     if (transA != null) cols = transA.apply(cols);
-                    Route r = route == null ? null : route.apply(cols);
+                    String[] cmp = trimSpace ? trimCols(cols) : cols;
+                    Route r = route == null ? null : route.apply(cmp);
                     int g = r == null ? -1 : r.group();
                     int b = r == null ? groups.size() : r.group();
                     Rules.RuleEngine rowEngine = r == null ? engine : engines[r.group()][r.sub()];
-                    String key = keyOf(rowEngine, cols);
+                    String key = keyOf(rowEngine, cmp);
                     if (key == null) { summary.malformedA++; continue; }
                     KeyIndex index = indexes[b];
                     if (index.get(key) != null) {
@@ -219,11 +221,12 @@ public final class Comparator {
                 for (java.util.Iterator<String[]> it = rowsB.iterator(); it.hasNext(); ) {
                     String[] cols = it.next();
                     if (transB != null) cols = transB.apply(cols);
-                    Route r = route == null ? null : route.apply(cols);
+                    String[] cmp = trimSpace ? trimCols(cols) : cols;
+                    Route r = route == null ? null : route.apply(cmp);
                     int g = r == null ? -1 : r.group();
                     int b = r == null ? groups.size() : r.group();
                     Rules.RuleEngine rowEngine = r == null ? engine : engines[r.group()][r.sub()];
-                    String key = keyOf(rowEngine, cols);
+                    String key = keyOf(rowEngine, cmp);
                     if (key == null) { summary.malformedB++; continue; }
                     if (routed) statBRows[b]++;
                     KeyIndex index = indexes[b];
@@ -236,20 +239,21 @@ public final class Comparator {
                     String[] aCols = index.get(key);
                     if (aCols == null) {
                         sink.addRow(condWrap(dynAttach(RowDiff.onlyB(key, Status.SECTION_DATA, cols),
-                                        dyn != null ? dyn.expandSingle(cols, rowEngine.skip, false) : null),
+                                        dyn != null ? dyn.expandSingle(cmp, rowEngine.skip, false) : null),
                                 routed, g));
                         summary.onlyB++;
                         if (routed) statOnlyB[b]++;
                     } else {
                         index.markSeen(key);
+                        String[] cmpA = trimSpace ? trimCols(aCols) : aCols;
                         int[] diffCols;
                         List<DynExpand.Val> vals = null;
                         if (dyn != null) {
-                            DynExpand.RowResult rr = dyn.compareRow(aCols, cols, rowEngine.skip);
+                            DynExpand.RowResult rr = dyn.compareRow(cmpA, cmp, rowEngine.skip);
                             diffCols = rr.diffCols();
                             vals = rr.vals();
                         } else {
-                            diffCols = compareCols(aCols, cols, rowEngine);
+                            diffCols = compareCols(cmpA, cmp, rowEngine);
                         }
                         if (diffCols.length > 0) {
                             sink.addRow(condWrap(dynAttach(
@@ -258,9 +262,9 @@ public final class Comparator {
                             if (routed) statDiff[b]++;
                             for (int ci : diffCols) summary.diffColFreq.merge(ci, 1L, Long::sum);
                         } else {
-                            // equal：B 隐含等于 A，不重复存 B
+                            // equal：保留 B 侧真实列数组，确保跳过栏位 A/B 各自展示真实原始值
                             sink.addRow(condWrap(dynAttach(
-                                    RowDiff.equal(key, Status.SECTION_DATA, aCols), vals), routed, g));
+                                    RowDiff.equal(key, Status.SECTION_DATA, aCols, cols), vals), routed, g));
                             summary.equal++;
                             if (routed) statEqual[b]++;
                         }
@@ -327,6 +331,27 @@ public final class Comparator {
      * 取记录主键：配置了 KEYSEQ 用主键列；未配置任何主键时整行作键（等价「整行对比」模式）；
      * 仅当主键列越界（列不足/格式异常）返回 null 计入 malformed。
      */
+    /** 去首尾空格（半角空格、制表符、全角空格 U+3000）；栏位内部空格保留，原串为 null 返回空串。 */
+    public static String stripEdges(String s) {
+        if (s == null || s.isEmpty()) return "";
+        int a = 0, b = s.length();
+        while (a < b && isEdgeSpace(s.charAt(a))) a++;
+        while (b > a && isEdgeSpace(s.charAt(b - 1))) b--;
+        return a == 0 && b == s.length() ? s : s.substring(a, b);
+    }
+
+    private static boolean isEdgeSpace(char c) {
+        return c == ' ' || c == '\t' || c == '　';
+    }
+
+    /** 栏位去首尾空格副本（供去空格前处理模式的建键/比较使用，不改动原始数组）。 */
+    public static String[] trimCols(String[] cols) {
+        if (cols == null || cols.length == 0) return cols == null ? new String[0] : cols;
+        String[] out = new String[cols.length];
+        for (int i = 0; i < cols.length; i++) out[i] = stripEdges(cols[i]);
+        return out;
+    }
+
     private static String keyOf(Rules.RuleEngine engine, String[] cols) {
         if (engine.keyColumns.isEmpty()) return String.join(Rules.KEY_SEP, cols);
         return engine.keyOf(cols);

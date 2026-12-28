@@ -194,6 +194,37 @@ public final class FieldMapStore implements AutoCloseable {
         return null;
     }
 
+    /**
+     * 配置「文件名通配」模式 → report_id（配置页列名提示用）。
+     * 配置通配串本身含 * / ? / #，不能经 {@link Path#of} 解析（非法字符会抛 InvalidPathException），故按字符串匹配：
+     * 精确 → 去扩展名茎精确 → 双向通配（类型模式匹配配置通配串，类型模式 #占位符 转 *；或配置通配串作为模式匹配类型模式）。
+     * 字面字符（去掉 * ? # 后）少于 3 个的通配名歧义太大，不猜，返回 null。
+     */
+    public synchronized String reportIdForPattern(String pattern) {
+        if (pattern == null || pattern.isBlank()) return null;
+        String name = pattern.strip();
+        if (name.replaceAll("[*?#]", "").length() < 3) return null;
+        String stem = stripExt(name);
+        for (FieldMaps.ReportType t : types.values()) {
+            if (t.reportFileName() != null && t.reportFileName().equalsIgnoreCase(name)) return t.reportId();
+        }
+        for (FieldMaps.ReportType t : types.values()) {
+            if (t.reportFileName() != null && stripExt(t.reportFileName()).equalsIgnoreCase(stem)) return t.reportId();
+        }
+        for (FieldMaps.ReportType t : types.values()) {
+            String p = t.reportFileName();
+            if (p == null || p.isBlank()) continue;
+            String pStem = stripExt(p);
+            String wide = toGlob(p);
+            if (globMatches(p, name) || globMatches(pStem, stem)
+                    || (wide != null && (globMatches(wide, name) || globMatches(wide, stem)))
+                    || globMatches(name, p) || globMatches(stem, pStem)) {
+                return t.reportId();
+            }
+        }
+        return null;
+    }
+
     /** #占位符（#[A-Za-z0-9_]+）转通配 *；空白返回 null。 */
     static String toGlob(String pattern) {
         return pattern == null || pattern.isBlank() ? null : pattern.replaceAll("#[A-Za-z0-9_]+", "*");

@@ -3,10 +3,16 @@ package com.textdiff.controller;
 import com.textdiff.config.AppPaths;
 import com.textdiff.custom.CustomCompareService;
 import com.textdiff.custom.CustomFormat;
+import com.textdiff.custom.CustomFormatPayloads;
+import com.textdiff.engine.JoinConfig;
 import com.textdiff.engine.RowDiff;
 import com.textdiff.export.CustomDiffCsv;
+import com.textdiff.store.CustomFormatConfigStore;
+import com.textdiff.store.CustomFormatSavedConfig;
+import com.textdiff.store.JobMeta;
 import com.textdiff.store.JobRecord;
 import com.textdiff.store.JobStore;
+import com.textdiff.store.Json;
 import com.textdiff.store.ResultFiles;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -37,11 +43,14 @@ public class CustomCompareController {
     private final JobStore store;
     private final CustomCompareService service;
     private final AppPaths paths;
+    private final CustomFormatConfigStore configStore;
 
-    public CustomCompareController(JobStore store, CustomCompareService service, AppPaths paths) {
+    public CustomCompareController(JobStore store, CustomCompareService service, AppPaths paths,
+                                   CustomFormatConfigStore configStore) {
         this.store = store;
         this.service = service;
         this.paths = paths;
+        this.configStore = configStore;
     }
 
     /**
@@ -56,9 +65,11 @@ public class CustomCompareController {
         if (pa == null || pa.isBlank() || pb == null || pb.isBlank()) {
             throw new IllegalArgumentException("缺少 dir_a / dir_b");
         }
+        boolean joinKeysInBody = CustomFormatPayloads.JOIN_BODY_KEYS.stream().anyMatch(body::containsKey);
+        JoinConfig join = CustomFormatPayloads.joinFromBody(body, joinKeysInBody);
         CustomFormat cfg = CustomFormat.of(str(body.get("start_pattern")),
                 str(body.get("end_pattern")), str(body.get("key_pattern")),
-                str(body.get("scene_sort")));
+                str(body.get("scene_sort")), join, str(body.get("conf_name")));
         var batch = service.submit(Path.of(pa), Path.of(pb), str(body.get("label")), cfg,
                 str(body.get("source_a")), str(body.get("source_b")));
         List<String> ids = store.listJobs(batch.id).stream().map(j -> j.id).toList();
@@ -137,8 +148,113 @@ public class CustomCompareController {
         try (var stream = ResultFiles.stream(Path.of(job.resultDir).resolve(ResultFiles.RESULT_JSONL))) {
             stream.forEach(rows::add);
         }
-        CustomDiffCsv.write(out, rows);
+        JobMeta meta = null;
+        try {
+            meta = ResultFiles.readMeta(Path.of(job.resultDir));
+        } catch (RuntimeException ignored) {
+            // 无 meta.json 时按无关联导出
+        }
+        CustomDiffCsv.write(out, rows, meta == null ? null : meta.join);
         return download(out, "text/csv;charset=UTF-8");
+    }
+
+    // ---- 自定义格式对比命名配置（独立存储 custom_format_configs.jsonl） ----
+
+    /** 全部命名配置（扁平 join_* 字段，便于前端载入/编辑）。 */
+    @GetMapping("/custom-configs")
+    public Map<String, Object> listConfigs() {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (CustomFormatSavedConfig c : configStore.all()) out.add(savedView(c));
+        return Map.of("configs", out);
+    }
+
+    @GetMapping("/custom-configs/get")
+    public Map<String, Object> getConfig(@RequestParam String nickname) {
+        CustomFormatSavedConfig c = configStore.get(nickname);
+        if (c == null) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "配置不存在: " + nickname);
+        return Map.of("config", savedView(c));
+    }
+
+    @PostMapping("/custom-configs")
+    public Map<String, Object> saveConfig(@RequestBody Map<String, Object> body) {
+        CustomFormatSavedConfig c = parseSavedConfig(body);
+        CustomFormatSavedConfig saved = configStore.save(c);
+        return Map.of("config", savedView(saved));
+    }
+
+    @DeleteMapping("/custom-configs")
+    public Map<String, Object> deleteConfig(@RequestParam String nickname) {
+        return Map.of("deleted", configStore.delete(nickname));
+    }
+
+    /** 导出命名配置 JSON（{"configs":[...]}）。 */
+    @GetMapping("/custom-configs/export")
+    public ResponseEntity<byte[]> exportConfigs() {
+        List<Map<String, Object>> list = new ArrayList<>();
+        for (CustomFormatSavedConfig c : configStore.all()) list.add(savedView(c));
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("configs", list);
+        byte[] bytes = Json.write(body).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        return ResponseEntity.ok()
+                .header("Content-Disposition", "attachment; filename=\"custom_format_configs.json\"")
+                .contentType(MediaType.parseMediaType("application/json;charset=UTF-8"))
+                .body(bytes);
+    }
+
+    /** 导入命名配置（全部校验通过后按 nickname 合并覆盖；任何校验失败不落盘）。 */
+    @SuppressWarnings("unchecked")
+    @PostMapping("/custom-configs/import")
+    public Map<String, Object> importConfigs(@RequestBody Map<String, Object> body) {
+        Object raw = body.get("configs");
+        if (!(raw instanceof List<?> list)) throw new IllegalArgumentException("导入失败: 缺少 configs 列表");
+        List<CustomFormatSavedConfig> parsed = new ArrayList<>();
+        for (Object o : list) {
+            if (!(o instanceof Map<?, ?> mm)) throw new IllegalArgumentException("导入失败: configs 项不是对象");
+            Map<String, Object> m = (Map<String, Object>) mm;
+            String nick = str(m.get("nickname"));
+            try {
+                parsed.add(parseSavedConfig(m));
+            } catch (RuntimeException e) {
+                throw new IllegalArgumentException("导入失败: " + (nick == null ? "" : nick) + ": "
+                        + (e.getMessage() == null ? e.toString() : e.getMessage()));
+            }
+        }
+        for (CustomFormatSavedConfig c : parsed) configStore.save(c);
+        return Map.of("imported", parsed.size(), "total", configStore.all().size());
+    }
+
+    /** 请求体/导入项 → 已校验的命名配置（nickname 必填；正则/关联配置非法抛 IAE）。 */
+    private static CustomFormatSavedConfig parseSavedConfig(Map<String, Object> body) {
+        String nickname = str(body.get("nickname"));
+        if (nickname == null || nickname.isBlank()) throw new IllegalArgumentException("配置名称不能为空");
+        String nick = nickname.strip();
+        boolean joinKeysInBody = CustomFormatPayloads.JOIN_BODY_KEYS.stream().anyMatch(body::containsKey);
+        JoinConfig join = CustomFormatPayloads.joinFromBody(body, joinKeysInBody);
+        CustomFormat f = CustomFormat.of(str(body.get("start_pattern")), str(body.get("end_pattern")),
+                str(body.get("key_pattern")), str(body.get("scene_sort")), join, nick);
+        return new CustomFormatSavedConfig(nick, f.startPattern(), f.endPattern(), f.keyPattern(),
+                f.sceneSort(), nz(str(body.get("source_a"))), nz(str(body.get("source_b"))),
+                nz(str(body.get("label"))), f.join(), 0);
+    }
+
+    /** 命名配置 → 扁平视图（含 join echo 字段）。 */
+    private static Map<String, Object> savedView(CustomFormatSavedConfig c) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("nickname", c.nickname());
+        m.put("start_pattern", c.startPattern());
+        m.put("end_pattern", c.endPattern());
+        m.put("key_pattern", c.keyPattern());
+        m.put("scene_sort", c.sceneSort());
+        m.put("source_a", c.sourceA());
+        m.put("source_b", c.sourceB());
+        m.put("label", c.label());
+        m.putAll(CustomFormatPayloads.joinEcho(c.join()));
+        m.put("updated_at", c.updatedAt());
+        return m;
+    }
+
+    private static String nz(String s) {
+        return s == null ? "" : s;
     }
 
     // ---- helpers ----

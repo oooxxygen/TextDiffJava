@@ -936,3 +936,42 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .rs-legend .lg.only { background: var(--only-present-bg); color: var(--text); }
 .rs-head .mini-btn { margin-left: 4px; }
 .rs-absent { padding: 6px 10px; color: var(--text-faint); font-family: var(--sans); }
+
+/* ---------- 关联文本补充取数（join） ---------- */
+.join-line { margin-top: 8px; font-size: 13px; padding: 6px 10px; border-radius: 6px; background: var(--surface-2); }
+.join-line .join-err { color: var(--diff-bar); font-weight: 600; margin-left: 8px; }
+.join-mark { margin-left: 6px; padding: 1px 7px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.join-mark.hit { background: var(--only-present-bg); color: var(--text); }
+.join-mark.miss { background: var(--surface-2); color: var(--text-soft); }
+.join-mark.ambiguous, .join-mark.error { background: var(--diff-bg); color: var(--diff-bar); }
+.join-panel { margin: 6px 10px 8px; border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; background: var(--surface-2); font-size: 13px; }
+.join-panel-title { font-weight: 600; margin-bottom: 4px; }
+.join-kv { display: flex; gap: 8px; padding: 2px 0; }
+.join-kv .jk { color: var(--text-soft); min-width: 120px; flex: none; }
+.join-kv .jv { white-space: pre-wrap; word-break: break-all; }
+.join-err { color: var(--diff-bar); font-weight: 600; margin-top: 4px; word-break: break-all; }
+.join-form-box { margin-top: 14px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); }
+.join-form-box .jfb-head { font-weight: 700; font-size: 13px; margin-bottom: 8px; }
+.join-form-box .jfb-head .hint { font-weight: 400; margin-left: 8px; }
+
+/* ---- 文本连接对比（原生追加补充槽位高亮 + 轻量状态标签） ---- */
+.gcell.link-diff {
+  outline: 1px dashed var(--warning, #b45309);
+  outline-offset: -2px;
+}
+.join-mark.link-tag {
+  cursor: help;
+  font-weight: 600;
+}
+.join-mark.link-tag.miss {
+  background: var(--surface-2, #f3f4f6);
+  color: var(--text-soft, #4b5563);
+}
+.join-mark.link-tag.multi {
+  background: #fef3c7;
+  color: #92400e;
+}
+.join-mark.link-tag.ldiff {
+  background: var(--diff-bg, #fde8e8);
+  color: var(--diff-bar, #c81e1e);
+}

@@ -80,6 +80,29 @@ class FieldMapStoreTest {
     }
 
     @Test
+    void reportIdForPatternMatchesConfigGlobs(@TempDir Path dir) {
+        try (FieldMapStore store = new FieldMapStore(dir, false)) {
+            store.importAll(
+                    List.of(type("R1", "01A***0*.v01"), type("R2", "01B3020D.v02"), type("R3", "01C#SEQ.i51")),
+                    List.of(), List.of("t.csv"));
+            // 配置通配名含 * ?（路径非法字符，不能经 Path 解析）：精确 / 去扩展名茎 / 大小写不敏感
+            assertEquals("R1", store.reportIdForPattern("01A***0*.v01"));
+            assertEquals("R1", store.reportIdForPattern("01A***0*"));
+            assertEquals("R1", store.reportIdForPattern("01a***0*.v01"));
+            // 配置通配串作为模式匹配类型模式（类型为字面名）
+            assertEquals("R2", store.reportIdForPattern("01B3020D*"));
+            // 类型模式 #占位符 转 * 后匹配配置通配串
+            assertEquals("R3", store.reportIdForPattern("01C*9.i51"));
+            // 纯通配 / 过短（字面字符 < 3）不猜；无匹配返回 null
+            assertNull(store.reportIdForPattern("*"));
+            assertNull(store.reportIdForPattern("??.txt"));
+            assertNull(store.reportIdForPattern("zzz.v01"));
+            assertNull(store.reportIdForPattern(" "));
+            assertNull(store.reportIdForPattern(null));
+        }
+    }
+
+    @Test
     void h2MirrorReceivesImportedRows(@TempDir Path dir) throws Exception {
         try (FieldMapStore store = new FieldMapStore(dir, true)) {
             store.importAll(

@@ -179,6 +179,7 @@ public class JobController {
                                      @RequestBody ApiPayloads.ComparePayload p) {
         JobRecord job = require(id);
         String configLine = ApiPayloads.buildLegacyLine(p);
+        configLine = carryOptional(configLine, job, !ApiPayloads.hasJoinKeys(p), p.trim_space() == null);
         job.configLine = configLine;
         job.status = JobRecord.PENDING;
         job.error = null;
@@ -236,7 +237,8 @@ public class JobController {
         // 预计算：新配置键值（各类型统一「先校验、后改写」，非法配置在改动任何作业前即失败）
         String newLegacyLine = null;
         String legacyNick = null;
-        Map<String, String> jsonUpdates = null; // custom/textline 的 JSON 键改写（null 键 = 删除该键）
+        boolean keepJoin = false, keepTrim = false;
+        Map<String, Object> jsonUpdates = null; // custom/textline 的 JSON 键改写（null 键 = 删除该键）
         String matchNick = null;                // custom 的同昵称匹配键
 
         if ("custom".equals(type)) {
@@ -247,8 +249,22 @@ public class JobController {
             String end = body.containsKey("end") ? nz(str(body.get("end"))) : g(cur, "end");
             String key = body.containsKey("key") ? nz(str(body.get("key"))) : g(cur, "key");
             String scene = body.containsKey("scene_sort") ? nz(str(body.get("scene_sort"))) : null;
+            // 关联补充字段合并（cur 打底 + body 覆盖）：缺省键沿用原配置，显式键（含空）覆盖
+            Map<String, Object> merged = new LinkedHashMap<>();
+            if (cur != null) merged.putAll(cur);
+            boolean joinKeysInBody = com.textdiff.custom.CustomFormatPayloads.JOIN_BODY_KEYS.stream()
+                    .anyMatch(body::containsKey);
+            if (joinKeysInBody) {
+                for (String k : com.textdiff.custom.CustomFormatPayloads.JOIN_BODY_KEYS) {
+                    if (body.containsKey(k)) merged.put(k, body.get(k));
+                }
+            }
+            boolean confInBody = body.containsKey("conf") || body.containsKey("conf_name");
+            String conf = confInBody ? nz(str(body.containsKey("conf") ? body.get("conf") : body.get("conf_name")))
+                    : g(cur, "conf");
+            com.textdiff.engine.JoinConfig jc = com.textdiff.custom.CustomFormatPayloads.joinFromBody(merged, true);
             com.textdiff.custom.CustomFormat.of(start, end, key,
-                    scene == null || scene.isBlank() ? null : scene); // 校验（非法正则 400）
+                    scene == null || scene.isBlank() ? null : scene, jc, conf); // 校验（非法正则/join 400）
             jsonUpdates = new LinkedHashMap<>();
             jsonUpdates.put("start", start);
             jsonUpdates.put("end", end);
@@ -256,6 +272,11 @@ public class JobController {
             if (body.containsKey("scene_sort")) {
                 jsonUpdates.put("scene_sort", scene == null || scene.isBlank() ? null : scene);
             }
+            if (joinKeysInBody) {
+                for (String k : com.textdiff.custom.CustomFormatPayloads.JOIN_BODY_KEYS) jsonUpdates.put(k, null);
+                com.textdiff.custom.CustomFormatPayloads.appendJoinJson(jsonUpdates, jc);
+            }
+            if (confInBody) jsonUpdates.put("conf", conf.isBlank() ? null : conf.strip());
             matchNick = com.textdiff.controller.ApiViews.jsonNick(src);
         } else if ("textline".equals(type)) {
             @SuppressWarnings("unchecked")
@@ -263,11 +284,26 @@ public class JobController {
             String kp = body.containsKey("key_positions") ? nz(str(body.get("key_positions"))) : g(cur, "keypos");
             String ea = body.containsKey("encoding_a") ? nz(str(body.get("encoding_a"))) : g(cur, "enca");
             String eb = body.containsKey("encoding_b") ? nz(str(body.get("encoding_b"))) : g(cur, "encb");
-            com.textdiff.textline.TextLineFormat.of(kp, ea, eb); // 校验（非法区间 400）
+            boolean tJoinBody = com.textdiff.custom.CustomFormatPayloads.COMMON_JOIN_KEYS.stream()
+                    .anyMatch(body::containsKey);
+            Map<String, Object> tMerged = new LinkedHashMap<>();
+            if (cur != null) tMerged.putAll(cur);
+            if (tJoinBody) {
+                for (String k : com.textdiff.custom.CustomFormatPayloads.COMMON_JOIN_KEYS) {
+                    if (body.containsKey(k)) tMerged.put(k, body.get(k));
+                }
+            }
+            com.textdiff.engine.JoinConfig tj =
+                    com.textdiff.custom.CustomFormatPayloads.joinCommonFromBody(tMerged, tJoinBody);
+            com.textdiff.textline.TextLineFormat.of(kp, ea, eb, tj); // 校验（非法区间/关联 400）
             jsonUpdates = new LinkedHashMap<>();
             jsonUpdates.put("keypos", kp);
             jsonUpdates.put("enca", ea);
             jsonUpdates.put("encb", eb);
+            if (tJoinBody) {
+                for (String k : com.textdiff.custom.CustomFormatPayloads.COMMON_JOIN_KEYS) jsonUpdates.put(k, null);
+                com.textdiff.custom.CustomFormatPayloads.appendJoinJson(jsonUpdates, tj);
+            }
         } else {
             ApiPayloads.ComparePayload p;
             try {
@@ -275,6 +311,8 @@ public class JobController {
             } catch (RuntimeException e) {
                 throw new IllegalArgumentException("重跑参数无效：" + e.getMessage());
             }
+            keepJoin = !ApiPayloads.hasJoinKeys(p);
+            keepTrim = p.trim_space() == null;
             newLegacyLine = ApiPayloads.buildLegacyLine(p);
             legacyNick = com.textdiff.engine.Rules
                     .parseLegacy(newLegacyLine, com.textdiff.task.JobManager.DEFAULT_DELIM,
@@ -298,7 +336,7 @@ public class JobController {
                 continue;
             }
             if (newLegacyLine != null) {
-                j.configLine = newLegacyLine;
+                j.configLine = carryOptional(newLegacyLine, j, keepJoin, keepTrim);
             } else {
                 applyJsonUpdates(j, jsonUpdates);
             }
@@ -334,11 +372,34 @@ public class JobController {
         }
     }
 
+    /** 标准重跑可选字段继承：keepJoin/keepTrim 为 true 时把旧 configLine 对应配置合并回新行。 */
+    private static String carryOptional(String built, JobRecord old, boolean keepJoin, boolean keepTrim) {
+        if (built == null || old == null || old.configLine == null || (!keepJoin && !keepTrim)) return built;
+        try {
+            com.textdiff.engine.CompareConfig oldCfg = com.textdiff.engine.Rules.parseLegacy(old.configLine,
+                    com.textdiff.task.JobManager.DEFAULT_DELIM, com.textdiff.task.JobManager.DEFAULT_TRAILER);
+            com.textdiff.engine.CompareConfig cfg = com.textdiff.engine.Rules.parseLegacy(built,
+                    com.textdiff.task.JobManager.DEFAULT_DELIM, com.textdiff.task.JobManager.DEFAULT_TRAILER);
+            boolean changed = false;
+            if (keepJoin && cfg.join == null && oldCfg.join != null) {
+                cfg.join = oldCfg.join;
+                changed = true;
+            }
+            if (keepTrim && !cfg.trimSpace && oldCfg.trimSpace) {
+                cfg.trimSpace = true;
+                changed = true;
+            }
+            return changed ? com.textdiff.engine.Rules.toLegacyLine(cfg, true) : built;
+        } catch (RuntimeException e) {
+            return built;
+        }
+    }
+
     /** 就地改写 JSON configLine 的键（值为 null 删除该键；非 JSON 行原样不动并抛参数错误）。 */
     @SuppressWarnings("unchecked")
-    private static void applyJsonUpdates(JobRecord j, Map<String, String> updates) {
+    private static void applyJsonUpdates(JobRecord j, Map<String, Object> updates) {
         Map<String, Object> m = Json.read(j.configLine, Map.class);
-        for (Map.Entry<String, String> e : updates.entrySet()) {
+        for (Map.Entry<String, Object> e : updates.entrySet()) {
             if (e.getValue() == null) m.remove(e.getKey());
             else m.put(e.getKey(), e.getValue());
         }

@@ -3,6 +3,7 @@ package com.textdiff.export;
 import com.textdiff.custom.CustomCompareEngine;
 import com.textdiff.engine.RowDiff;
 import com.textdiff.engine.Status;
+import com.textdiff.store.JobMeta;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
@@ -63,5 +64,29 @@ class CustomDiffCsvTest {
         String body = Files.readString(out, StandardCharsets.UTF_8).substring(1);
         assertTrue(body.contains("\"K, \"\"x\"\"\",,"));
         assertTrue(body.contains("\"a,\"\"b\"\"\nc\""));
+    }
+
+    @Test
+    void 关联补充已原生在段尾内容中_外联差异独立行标注() throws Exception {
+        JobMeta.Join join = new JobMeta.Join();
+        join.mode = "custom";
+        join.fetchColumns = List.of(2);
+        RowDiff diffSeg = new RowDiff("SM001", Status.DIFF, CustomCompareEngine.SECTION,
+                new String[]{":20:SM001", "goldA"}, new String[]{":20:SM001x", "goldB"}, new int[]{0})
+                .withLinkCols(new String[]{":20:SM001", "goldA"}, new String[]{":20:SM001x", "goldB"},
+                        new RowDiff.Link("hit", "hit", 0, 0, new int[]{1}, null));
+        RowDiff onlyA = new RowDiff("SM002", Status.UNMATCHED_A, CustomCompareEngine.SECTION,
+                new String[]{":20:SM002", "extOnlyA"}, null, new int[0])
+                .withLinkCols(new String[]{":20:SM002", "extOnlyA"}, null,
+                        new RowDiff.Link("hit", "none", 0, 0, new int[0], null));
+        List<RowDiff> rows = List.of(diffSeg, onlyA);
+        Path out = Path.of("build", "tmp-test", "customdiff-join.csv");
+        Files.deleteIfExists(out);
+        CustomDiffCsv.write(out, rows, join);
+        String[] lines = Files.readString(out, StandardCharsets.UTF_8).substring(1).split(CRLF);
+        assertEquals("状态,对比范围,主键,段内行号,A内容,B内容", lines[0], "不再追加单列拼接的关联补充列");
+        assertTrue(lines[1].startsWith("diff,原段,SM001,1,"));
+        assertTrue(lines[2].startsWith("外联差异,原段,SM001,2,goldA,goldB"), lines[2]);
+        assertTrue(lines[3].contains("extOnlyA"), "单侧行的补充段尾行包含在 A内容 内");
     }
 }

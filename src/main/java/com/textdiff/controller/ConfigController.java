@@ -251,6 +251,19 @@ public class ConfigController {
         if (priSeq != null && !priSeq.isBlank()) sb.append(":PRISEQ=").append(priSeq.strip());
         String addmod = str(body.get("addmod"));
         if (addmod != null && !addmod.isBlank()) sb.append(":ADDMOD=").append(addmod.strip());
+        // 标准双向文本连接对比（10 个 join_* 键任一出现在请求体 → 按 payload 重建，全空 = 清除；均未带 → 沿用 existing）
+        boolean joinTouched = ApiPayloads.STD_JOIN_KEYS.stream().anyMatch(body::containsKey);
+        com.textdiff.engine.JoinConfig joinFromReq = ApiPayloads.standardJoinFromBody(body);
+        String joinKeyPat = str(body.get("join_key_pattern"));
+        String joinKeyPat61 = str(body.get("join_scene61_key_pattern"));
+        if ((joinKeyPat != null && !joinKeyPat.isBlank())
+                || (joinKeyPat61 != null && !joinKeyPat61.isBlank())) {
+            throw new IllegalArgumentException("标准对比配置不支持关联键提取式（仅自定义格式对比可用）");
+        }
+        boolean trimTouched = body.containsKey("trim_space");
+        Object trimObj = body.get("trim_space");
+        boolean trimVal = trimObj instanceof Boolean b ? b
+                : "1".equals(String.valueOf(trimObj)) || "true".equalsIgnoreCase(String.valueOf(trimObj));
         // 条件对比组（[] 段）：请求显式携带 cond_groups（可空数组=清空）→ 追加条件段；未携带 → 沿用现值
         Object condBody = body.get("cond_groups");
         if (condBody instanceof List<?> gl) {
@@ -285,7 +298,11 @@ public class ConfigController {
             if (condBody == null && !existing.condGroups.isEmpty()) {
                 parsed.condGroups = existing.condGroups; // 旧客户端/未带条件段字段 → 保留既有条件组
             }
+            if (!joinTouched) parsed.join = existing.join;
+            if (!trimTouched) parsed.trimSpace = existing.trimSpace; // 未带去空格开关 → 沿用既有
         }
+        if (joinTouched) parsed.join = joinFromReq;
+        if (trimTouched) parsed.trimSpace = trimVal;
         if (colNames != null && !colNames.isEmpty()) parsed.columnNames = colNames;
         String line = Rules.toLegacyLine(parsed, true);
         // 写目标文件：① source_file=target 且 source_line 有效且该行昵称一致 → 按行号精确替换；
@@ -656,6 +673,38 @@ public class ConfigController {
     }
 
     /**
+     * 配置页主键/跳过栏位的列名提示：按对比作业注入列名的同一优先级解析
+     * （昵称命中源系统字段配置 → 文件名通配匹配，含 #占位符；与 JobManager 一致要求解析到非空列名）。
+     * 未命中返回空列表（200，不 404），前端显示「无列名映射」。
+     * 按需单表查询：800 表 / 万级栏位规模下只下发当前编辑的那一张表，不做全量下发。
+     */
+    @GetMapping("/configs/column-names")
+    public Map<String, Object> columnNames(@RequestParam(required = false) String nickname,
+                                           @RequestParam(name = "file_glob", required = false) String fileGlob) {
+        String nick = nickname == null ? "" : nickname.strip();
+        String glob = fileGlob == null ? "" : fileGlob.strip();
+        String id = null;
+        String matchedBy = null;
+        List<String> names = List.of();
+        if (fieldMaps != null) {
+            if (!nick.isEmpty() && fieldMaps.typeByReport(nick) != null) {
+                names = fieldMaps.fieldNamesFor(nick);
+                if (!names.isEmpty()) { id = nick; matchedBy = "nickname"; }
+            }
+            if (names.isEmpty() && !glob.isEmpty()) {
+                String rid = fieldMaps.reportIdForPattern(glob);
+                List<String> n = rid == null ? List.of() : fieldMaps.fieldNamesFor(rid);
+                if (!n.isEmpty()) { id = rid; matchedBy = "file_glob"; names = n; }
+            }
+        }
+        Map<String, Object> out = new java.util.LinkedHashMap<>();
+        out.put("report_id", id);
+        out.put("matched_by", matchedBy);
+        out.put("names", names);
+        return out;
+    }
+
+    /**
      * 基线导入：上传 .conf/.txt/.json 配置文件（每行一条 legacy 规则），按昵称合并写入 default.conf
      * （同名昵称以新内容替换），并同步生成 current.conf。返回写入条数与文件名。
      */
@@ -805,7 +854,10 @@ public class ConfigController {
             var sh1 = wb.createSheet("生效配置");
             java.util.List<String> heads = java.util.List.of("配置文件", "昵称", "文件名通配", "主键栏位",
                     "跳过栏位", "忽略栏位", "分隔符", "编码A", "编码B", "来源A", "来源B",
-                    "折叠行前缀", "优先级", "增量栏位", "列名字段", "条件规则", "修改时间");
+                    "折叠行前缀", "优先级", "增量栏位", "列名字段", "条件规则",
+                    "关联键栏位", "外联内键栏位", "关联取数列", "关联命名规则",
+                    "外联目录A", "外联目录B", "关联名称", "关联分隔符", "关联编码", "关联尾部前缀",
+                    "去空格前处理", "修改时间");
             var r0 = sh1.createRow(0);
             for (int c = 0; c < heads.size(); c++) r0.createCell(c).setCellValue(heads.get(c));
             int r = 1;
@@ -831,7 +883,22 @@ public class ConfigController {
                             : Rules.addmod1based(cfg.incrFields));
                     row.createCell(14).setCellValue(String.join("\n", cfg.columnNames));
                     row.createCell(15).setCellValue(condRuleCellText(cfg));
-                    row.createCell(16).setCellValue(mtimeText(v[1]));
+                    com.textdiff.engine.JoinConfig jn = cfg.join != null && cfg.join.enabled() ? cfg.join : null;
+                    row.createCell(16).setCellValue(jn == null ? ""
+                            : strOrEmpty(ApiPayloads.seq1based(jn.keyColumns())));
+                    row.createCell(17).setCellValue(jn == null ? ""
+                            : strOrEmpty(ApiPayloads.seq1based(jn.targetKeyColumns())));
+                    row.createCell(18).setCellValue(jn == null ? ""
+                            : strOrEmpty(ApiPayloads.seq1based(jn.fetchColumns())));
+                    row.createCell(19).setCellValue(jn == null ? "" : jn.filePattern());
+                    row.createCell(20).setCellValue(jn == null ? "" : jn.dirA());
+                    row.createCell(21).setCellValue(jn == null ? "" : jn.dirB());
+                    row.createCell(22).setCellValue(jn == null ? "" : jn.label());
+                    row.createCell(23).setCellValue(jn == null ? "" : jn.delimiter());
+                    row.createCell(24).setCellValue(jn == null ? "" : jn.encoding());
+                    row.createCell(25).setCellValue(jn == null ? "" : jn.trailerPrefix());
+                    row.createCell(26).setCellValue(cfg.trimSpace ? "是" : "");
+                    row.createCell(27).setCellValue(mtimeText(v[1]));
                 } catch (RuntimeException ignored) {
                 }
             }
@@ -962,6 +1029,27 @@ public class ConfigController {
                     }
                     CompareConfig cfg = Rules.parseLegacy(sb.toString(),
                             ApiPayloads.JobDefaults.DELIM, ApiPayloads.JobDefaults.TRAILER);
+                    String trimTxt = cellStr(row, col.get("去空格前处理")).strip();
+                    cfg.trimSpace = trimTxt.equals("是") || trimTxt.equalsIgnoreCase("true") || trimTxt.equals("1");
+                    // 双向关联列（旧表缺列 → cellStr 返回 ""，无关联）；关联命名规则非空才组装（兼容旧表头「关联文件」）
+                    String jFilePat = cellStr(row, col.get("关联命名规则")).strip();
+                    if (jFilePat.isEmpty() && col.containsKey("关联文件")) {
+                        jFilePat = cellStr(row, col.get("关联文件")).strip();
+                    }
+                    if (!jFilePat.isEmpty()) {
+                        Integer innerCol = col.containsKey("外联内键栏位") ? col.get("外联内键栏位") : col.get("目标键栏位");
+                        cfg.join = com.textdiff.engine.JoinConfig.standard(
+                                ApiPayloads.parseSeqOrEmpty(cellStr(row, col.get("关联键栏位")).strip()),
+                                ApiPayloads.parseSeqOrEmpty(cellStr(row, innerCol).strip()),
+                                ApiPayloads.parseSeqOrEmpty(cellStr(row, col.get("关联取数列")).strip()),
+                                cellStr(row, col.get("外联目录A")).strip(),
+                                cellStr(row, col.get("外联目录B")).strip(),
+                                jFilePat,
+                                cellStr(row, col.get("关联名称")).strip(),
+                                cellStr(row, col.get("关联分隔符")), // 分隔符内部空格有效，不 strip
+                                cellStr(row, col.get("关联编码")).strip(),
+                                cellStr(row, col.get("关联尾部前缀")));
+                    }
                     merged.put(dedupeKey(Rules.toLegacyLine(cfg, true)), Rules.toLegacyLine(cfg, true));
                     imported++;
                 } catch (RuntimeException ex) {

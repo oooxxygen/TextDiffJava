@@ -190,11 +190,19 @@ public class WebBeansConfig {
     /** 自定义格式对比服务（【自定义格式对比】：段起止/主键正则的报文类文本对比）；作业经 JobManager.submit 路由执行。 */
     @Bean(destroyMethod = "close")
     public com.textdiff.custom.CustomCompareService customCompareService(
-            DualJobStore store, AppPaths paths, AppConfig cfg, JobManager jobManager) {
+            DualJobStore store, AppPaths paths, AppConfig cfg, JobManager jobManager,
+            com.textdiff.store.FieldMapStore fieldMaps) {
         com.textdiff.custom.CustomCompareService svc = new com.textdiff.custom.CustomCompareService(
-                store, paths.resultsDir(), Math.max(1, cfg.engine().maxThreads()));
+                store, paths.resultsDir(), Math.max(1, cfg.engine().maxThreads()),
+                fieldMaps, cfg.engine().maxInMemoryBytes());
         jobManager.customRunner = svc::run;
         return svc;
+    }
+
+    /** 自定义格式对比命名配置存储（配置管理页可视化维护，JSONL）。 */
+    @Bean(destroyMethod = "close")
+    public com.textdiff.store.CustomFormatConfigStore customFormatConfigStore(AppPaths paths) {
+        return new com.textdiff.store.CustomFormatConfigStore(paths.baseDir().resolve("store"));
     }
 
     /** 普通文本比对命名配置存储（自定义名称保存、载入复用，JSONL）。 */

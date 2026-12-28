@@ -58,13 +58,38 @@ public class TextLineCompareController {
 
     /** 保存命名配置（同昵称覆盖；文件名筛选正则/通配均非法时拒绝）。 */
     @PostMapping("/textline-configs")
-    public Map<String, Object> saveConfig(@RequestBody TextLineSavedConfig c) {
-        if (c.nickname() == null || c.nickname().isBlank()) {
-            throw new IllegalArgumentException("配置昵称不能为空");
-        }
-        TextLineFormat.of(c.keyPositions(), c.encodingA(), c.encodingB()); // 区间语法校验
-        TextLineCompareService.compileFilter(c.fileRegex());               // 文件名筛选校验
+    public Map<String, Object> saveConfig(@RequestBody Map<String, Object> body) {
+        TextLineSavedConfig c = savedFromMap(body);
         return Map.of("ok", true, "config", configs.save(c));
+    }
+
+    /** 扁平 JSON（key_positions / join_* 或嵌套 join 对象）→ TextLineSavedConfig（保存与导入共用）。 */
+    private static TextLineSavedConfig savedFromMap(Map<String, Object> b) {
+        String nick = b.get("nickname") == null ? "" : b.get("nickname").toString().strip();
+        if (nick.isEmpty()) throw new IllegalArgumentException("配置昵称不能为空");
+        com.textdiff.engine.JoinConfig join = null;
+        if (b.get("join") instanceof Map<?, ?> jm) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> jmap = (Map<String, Object>) jm;
+            com.textdiff.engine.JoinConfig j = com.textdiff.store.Json.MAPPER
+                    .convertValue(jmap, com.textdiff.engine.JoinConfig.class);
+            if (j != null && j.enabled()) join = j;
+        }
+        if (join == null) join = com.textdiff.custom.CustomFormatPayloads.joinCommonFromBody(b, false);
+        String keyPos = strVal(b.get("key_positions"));
+        String encA = strVal(b.get("encoding_a"));
+        String encB = strVal(b.get("encoding_b"));
+        String fileRegex = strVal(b.get("file_regex"));
+        TextLineFormat.of(keyPos, encA, encB, join); // 区间与关联配置校验
+        TextLineCompareService.compileFilter(fileRegex); // 文件名筛选校验
+        long created = b.get("created_at") instanceof Number n ? n.longValue() : 0L;
+        return new TextLineSavedConfig(nick, strVal(b.get("group_name")), fileRegex,
+                keyPos, encA, encB, strVal(b.get("source_a")), strVal(b.get("source_b")),
+                strVal(b.get("label")), created, join);
+    }
+
+    private static String strVal(Object o) {
+        return o == null ? "" : o.toString();
     }
 
     /** 删除命名配置。 */
@@ -104,12 +129,10 @@ public class TextLineCompareController {
         List<String> errors = new ArrayList<>();
         for (int i = 0; i < list.size(); i++) {
             try {
-                TextLineSavedConfig c = Json.read(Json.write(list.get(i)), TextLineSavedConfig.class);
-                if (c.nickname() == null || c.nickname().isBlank()) {
-                    throw new IllegalArgumentException("昵称为空");
-                }
-                TextLineFormat.of(c.keyPositions(), c.encodingA(), c.encodingB());
-                TextLineCompareService.compileFilter(c.fileRegex());
+                if (!(list.get(i) instanceof Map<?, ?>)) throw new IllegalArgumentException("条目不是对象");
+                @SuppressWarnings("unchecked")
+                Map<String, Object> m = (Map<String, Object>) list.get(i);
+                TextLineSavedConfig c = savedFromMap(m);
                 configs.save(c);
                 saved++;
             } catch (Exception e) {
@@ -152,8 +175,10 @@ public class TextLineCompareController {
             List<String> ids = store.listJobs(batch.id).stream().map(j -> j.id).toList();
             return Map.of("batch_id", batch.id, "job_ids", ids, "job_count", ids.size());
         }
+        com.textdiff.engine.JoinConfig join =
+                com.textdiff.custom.CustomFormatPayloads.joinCommonFromBody(body, false);
         TextLineFormat cfg = TextLineFormat.of(str(body.get("key_positions")),
-                str(body.get("encoding_a")), str(body.get("encoding_b")));
+                str(body.get("encoding_a")), str(body.get("encoding_b")), join);
         var batch = service.submit(Path.of(pa), Path.of(pb), label, cfg,
                 str(body.get("file_regex")), str(body.get("source_a")), str(body.get("source_b")));
         List<String> ids = store.listJobs(batch.id).stream().map(j -> j.id).toList();

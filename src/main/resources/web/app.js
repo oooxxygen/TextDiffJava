@@ -25,7 +25,7 @@ const LOCK_WRITE_PREFIXES = [
   "/api/settings/ai", "/api/settings/runtime", "/api/settings/jvm", "/api/settings/extract",
   "/api/settings/tasks", "/api/configs", "/api/config-files", "/api/charset-map",
   "/api/ctis-dyn/import", "/api/discard-fields", "/api/compare-groups", "/api/split-configs",
-  "/api/textline-configs", "/api/knowledge",
+  "/api/textline-configs", "/api/knowledge", "/api/custom-configs",
 ];
 const LOCK_WRITE_EXEMPT = ["/api/config-lock", "/api/settings/ai/test"];
 function lockBlocks(method, url) {
@@ -550,9 +550,89 @@ const SeqField = {
   </div>`,
 };
 
+/* ---------- 文本连接对比（双向外联：补充槽位原生追加在原文之后，差异只高亮不计数） ---------- */
+const CUSTOM_JOIN_FIELDS = ["join_key_pattern", "join_scene61_key_pattern", "join_file_pattern",
+  "join_fetch_seq", "join_target_key_seq", "join_dir_a", "join_dir_b", "join_label",
+  "join_delimiter", "join_encoding", "join_trailer_prefix"];
+const STD_JOIN_FIELDS = ["join_key_seq", "join_target_key_seq", "join_fetch_seq",
+  "join_file_pattern", "join_dir_a", "join_dir_b", "join_label", "join_delimiter",
+  "join_encoding", "join_trailer_prefix"];
+const COMMON_JOIN_FIELDS = ["join_file_pattern", "join_fetch_seq", "join_target_key_seq",
+  "join_dir_a", "join_dir_b", "join_label", "join_delimiter", "join_encoding", "join_trailer_prefix"];
+
+function linkCountOf(join) {
+  const cols = (join && (join.fetch_columns || join.fetchColumns)) || [];
+  return Array.isArray(cols) ? cols.length : 0;
+}
+function linkHeadersOf(join) {
+  const cols = (join && (join.fetch_columns || join.fetchColumns)) || [];
+  const names = (join && (join.fetch_names || join.fetchNames)) || [];
+  const out = [];
+  for (let i = 0; i < cols.length; i++) {
+    out.push("关联·" + (names[i] || ("栏位" + (cols[i] != null ? cols[i] : (i + 1)))));
+  }
+  return out;
+}
+function linkLocalIndexOf(row, join, i) {
+  const k = linkCountOf(join);
+  if (!row || !row.link || k <= 0) return -1;
+  const arr = row.a_cols || row.b_cols || [];
+  const loc = i - (arr.length - k);
+  return loc >= 0 && loc < k ? loc : -1;
+}
+function linkDiffSetOf(row) {
+  const d = (row && row.link && (row.link.diff_cols || row.link.diffCols)) || [];
+  return new Set(d);
+}
+function linkHintsOf(row) {
+  const lk = row && row.link;
+  if (!lk) return [];
+  const out = [];
+  const as = lk.a_state || lk.aState || "none";
+  const bs = lk.b_state || lk.bState || "none";
+  const err = lk.error || "";
+  const ad = lk.a_dup || lk.aDup || 0, bd = lk.b_dup || lk.bDup || 0;
+  if (as === "miss" && bs === "miss") out.push({ cls: "miss", text: "外联A/B未命中", title: err || "两侧外联均未找到对应键记录" });
+  else if (as === "miss") out.push({ cls: "miss", text: "外联A未命中", title: err || "A 侧外联未找到对应键记录" });
+  else if (bs === "miss") out.push({ cls: "miss", text: "外联B未命中", title: err || "B 侧外联未找到对应键记录" });
+  else if (err) out.push({ cls: "miss", text: "外联告警", title: err });
+  if (ad > 0 || bd > 0) out.push({ cls: "multi", text: "外联多行·取首条", title: "匹配多条外联记录仅取第一条（A多 " + ad + " / B多 " + bd + "）" });
+  const nd = linkDiffSetOf(row).size;
+  if (nd > 0) out.push({ cls: "ldiff", text: "外联差异×" + nd + "（不计）", title: "外联补充差异已高亮，不计入行状态与差异统计" });
+  return out;
+}
+function linkSummaryLine(j, modeLabel) {
+  if (!j) return "";
+  const name = j.label || j.file_pattern || j.filePattern || "外联";
+  return "🔗 文本连接对比（" + modeLabel + "）：" + name
+    + " · 参与 " + (j.total || 0) + " 行"
+    + " · A侧命中 " + (j.a_hit || 0) + " / 未命中 " + (j.a_miss || 0)
+    + " · B侧命中 " + (j.b_hit || 0) + " / 未命中 " + (j.b_miss || 0)
+    + " · 外联差异 " + (j.diff_highlight_rows || 0) + " 行（仅高亮不计差异）"
+    + ((j.multi_rows || 0) ? " · 多行告警 " + j.multi_rows + " 行" : "");
+}
+function seqFromCols(cols) {
+  return Array.isArray(cols) ? cols.map(x => Number(x) + 1).join("/") : "";
+}
+function fillJoinForm(form, fields, c, enFlag) {
+  const en = enFlag !== undefined ? enFlag : !!(c && c.join_enabled);
+  for (const k of fields) {
+    const v = c ? c[k] : null;
+    if (!en) { form[k] = ""; continue; }
+    form[k] = (k === "join_delimiter" || k === "join_trailer_prefix")
+      ? (v != null ? v : "") : (v != null ? String(v) : "");
+  }
+}
+function joinBodyFields(form, fields, enabledFlag) {
+  const en = enabledFlag !== undefined ? enabledFlag : !!form.join_enabled;
+  const o = {};
+  for (const k of fields) o[k] = en ? (form[k] != null ? form[k] : "") : "";
+  return o;
+}
+
 /* ---------- 记录行组件 ---------- */
 const RecordRow = {
-  props: ["row", "skipSet", "columnNames", "sourceA", "sourceB", "forceOpen", "forceCollapse", "defaultOpen", "note", "supportsNote", "dynCols", "monitorMap", "condTips"],
+  props: ["row", "skipSet", "columnNames", "sourceA", "sourceB", "forceOpen", "forceCollapse", "defaultOpen", "note", "supportsNote", "dynCols", "monitorMap", "condTips", "join"],
   emits: ["save-note"],
   setup(props, { emit }) {
     const localOpen = ref(!!props.defaultOpen);
@@ -605,6 +685,11 @@ const RecordRow = {
     // 明细网格字段名：差异栏位且为关注栏位时同样加前缀（未参与差异的关注栏位不加）
     function gridFieldName(i) {
       const c = i - 1;
+      const loc = linkLocalIndexOf(props.row, props.join, c);
+      if (loc >= 0) {
+        const hs = linkHeadersOf(props.join);
+        return hs[loc] || ("关联·栏位" + (loc + 1));
+      }
       const name = colName(c) || "";
       return diffSet.value.has(c) ? monitorPrefix(c) + name : name;
     }
@@ -651,16 +736,18 @@ const RecordRow = {
       }
     }
 
+    const linkDiffSet = computed(() => linkDiffSetOf(props.row));
     function lineClass(side, i) {
       const cls = [];
       if (props.skipSet.has(i)) cls.push("skip");
       if (diffSet.value.has(i) || (isDynCol(i) && dynDiffOf(i))) cls.push("diff");
+      if (linkDiffSet.value.has(i)) cls.push("diff", "link-diff");
       return cls;
     }
 
-    // 返回某侧某列的分段（用于字符级高亮）；差异列实时计算 opcodes
+    // 返回某侧某列的分段（用于字符级高亮）；差异列/外联补充差异列实时计算 opcodes
     function cellSegs(side, i, val) {
-      if (diffSet.value.has(i)) {
+      if (diffSet.value.has(i) || linkDiffSet.value.has(i)) {
         const a = props.row.a_cols ? (props.row.a_cols[i] || "") : "";
         const b = props.row.b_cols ? (props.row.b_cols[i] || "") : "";
         return segments(side === "a" ? a : b, computeOpcodes(a, b), side);
@@ -669,9 +756,10 @@ const RecordRow = {
     }
 
     const hasNames = computed(() => Array.isArray(props.columnNames) && props.columnNames.some(n => n));
+    const linkHints = computed(() => linkHintsOf(props.row));
     return { isOpen, toggle, rootRef, sideCols, lineClass, cellSegs, maxLen, colName, gridFieldName, hasNames,
              isDynCol, dynSubs, dynSegs, dynSubLabel, dynTitle, dynDiffOf, diffColLabel,
-             condBadge, condTip,
+             condBadge, condTip, linkHints,
              noteEditing, noteDraft, hasNote, openNote, cancel, saveNote, delNote };
   },
   template: `
@@ -682,6 +770,7 @@ const RecordRow = {
       <span class="key">{{ keyText(row.key) }}</span>
       <span class="tag" :class="row.status">{{ statusLabel(row.status) }}</span>
       <span class="meta" v-if="row.diff_cols && row.diff_cols.length">差异列: {{ row.diff_cols.map(diffColLabel).join(', ') }}</span>
+      <span v-for="(h, hi) in linkHints" :key="'lh' + hi" class="join-mark link-tag" :class="h.cls" :title="h.title">{{ h.text }}</span>
       <span class="rec-fill"></span>
       <button v-if="supportsNote" class="note-mark" :class="{ has: hasNote }" @click.stop="openNote"
               :title="hasNote ? '查看/编辑评议' : '添加评议'">{{ hasNote ? '📝 已评议' : '✏️ 评议' }}</button>
@@ -758,7 +847,7 @@ const ZonePanel = {
   components: { RecordRow },
   props: ["jobId", "zone", "label", "total", "skipSet", "columnNames", "sourceA", "sourceB",
           "openByDefault", "recordsOpen", "pageSize", "exportUrl", "exportLabel", "dynCols",
-          "supportsNote", "notes", "noteCount", "extQuery", "extQueryNonce", "notesNonce", "monitorMap", "extraExports", "condTips"],
+          "supportsNote", "notes", "noteCount", "extQuery", "extQueryNonce", "notesNonce", "monitorMap", "extraExports", "condTips", "join"],
   emits: ["save-note"],
   setup(props, { emit }) {
     const open = ref(!!props.openByDefault);
@@ -881,7 +970,7 @@ const ZonePanel = {
       <RecordRow v-for="(r, idx) in rows" :key="idx" :row="r" :skip-set="skipSet" :column-names="columnNames"
                  :source-a="sourceA" :source-b="sourceB" :force-open="allOpen" :force-collapse="collapseNonce"
                  :default-open="recordsOpen" :supports-note="supportsNote" :note="noteOf(r.key)" :dyn-cols="dynCols"
-                 :monitor-map="monitorMap" :cond-tips="condTips" :cond-tips="condTips" @save-note="onSaveNote" />
+                 :monitor-map="monitorMap" :cond-tips="condTips" :join="join" @save-note="onSaveNote" />
       <div class="load-more" v-if="loading">
         <span class="muted">加载中…</span>
       </div>
@@ -1234,9 +1323,18 @@ const ConfigPanel = {
       source_a: "A", source_b: "B",
       key_seq: "", omit_seq: "", pri_seq: "", replace_rules_text: "",
       cond_groups: [],
+      trim_space: false, join_enabled: false,
+      join_key_seq: "", join_target_key_seq: "", join_fetch_seq: "", join_file_pattern: "",
+      join_dir_a: "", join_dir_b: "", join_label: "", join_delimiter: "", join_encoding: "",
+      join_trailer_prefix: "",
     });
-    // 可被“同步最新配置”覆盖，故用 ref（而非只读 computed）
     const columnNames = ref((props.meta.config || {}).column_names || []);
+    function applyJoinEcho(c) {
+      form.trim_space = !!(c && c.trim_space);
+      const en = !!(c && c.join_enabled);
+      form.join_enabled = en;
+      fillJoinForm(form, STD_JOIN_FIELDS, en ? c : null, en);
+    }
 
     function rrToText(rr) {
       const disp = {};
@@ -1260,6 +1358,7 @@ const ConfigPanel = {
       form.addmod = c.addmod || "";
       form.replace_rules_text = rrToText(c.replace_rules);
       form.cond_groups = condDefsToGroups(c.cond_defs);
+      applyJoinEcho(c);
       columnNames.value = c.column_names || [];
     }
     loadFromMeta();
@@ -1309,6 +1408,9 @@ const ConfigPanel = {
         column_names: columnNames.value && columnNames.value.length ? columnNames.value : null,
         // 条件对比组（显式携带；重跑/保存均保留；仅下发含有效子规则的组，rules 数组新形状）
         cond_groups: groupsToPayload(form.cond_groups),
+        // 文本连接对比（始终携带 10 个 join_* 键：未启用时全空串 → 服务端清除关联）与去空格开关
+        ...joinBodyFields(form, STD_JOIN_FIELDS, form.join_enabled),
+        trim_space: !!form.trim_space,
       };
       if (form.replace_rules_text.trim()) {
         try { body.replace_rules = JSON.parse(form.replace_rules_text); }
@@ -1364,6 +1466,7 @@ const ConfigPanel = {
         form.omit_seq = seqToStr(c.omit_columns);
         form.replace_rules_text = rrToText(c.replace_rules);
         form.cond_groups = condDefsToGroups(c.cond_defs);
+        applyJoinEcho(c);
         columnNames.value = c.column_names || columnNames.value;
         editing.value = true;
         toast.value = "已同步最新配置（来源 " + (c._source || "配置库") + "），确认后点「修改并重新执行」";
@@ -1462,6 +1565,42 @@ const ConfigPanel = {
             <option v-for="f in confFiles" :key="f.name" :value="f.name"
                     :disabled="f.name === 'default.conf'">{{ f.name }}（{{ f.rules || 0 }} 条规则）</option>
           </select></div>
+      </div>
+      <div class="join-form-box" style="margin-top:12px;">
+        <div class="jfb-head" style="margin-bottom:6px;">
+          <label style="display:inline-flex;align-items:center;gap:6px;font-weight:400;">
+            <input type="checkbox" v-model="form.trim_space" :disabled="!editing" />去空格前处理
+          </label>
+          <span class="hint">默认关；开启后比对与建键前去除各栏位首尾空格（含全/半角空格），页面与导出仍展示原始未去空格值</span>
+        </div>
+        <div class="jfb-head">🔗 文本连接对比 · 双向外联补充（可选）
+          <label style="display:inline-flex;align-items:center;gap:6px;margin-left:10px;font-weight:400;">
+            <input type="checkbox" v-model="form.join_enabled" :disabled="!editing" />启用关联
+          </label>
+          <span class="hint">A、B 各自按目录与命名规则匹配外联文本，把取数栏位原生追加在原文之后展示/导出；外联差异只高亮，不改变原行状态与差异计数</span>
+        </div>
+        <div class="form-grid" v-if="form.join_enabled">
+          <div class="field mono"><label>关联键栏位（1-based，可空 = 默认主键）</label>
+            <input v-model="form.join_key_seq" :readonly="!editing" placeholder="留空用主键，如 1" /></div>
+          <div class="field mono"><label>外联内键栏位（1-based，外联文件中按该列值匹配关联键；留空 = 直接取首条）</label>
+            <input v-model="form.join_target_key_seq" :readonly="!editing" placeholder="如 1；留空取首条" /></div>
+          <div class="field mono"><label>取数列（1-based，多列 / 分隔，必填）</label>
+            <input v-model="form.join_fetch_seq" :readonly="!editing" placeholder="如 4/5" /></div>
+          <div class="field mono"><label>命名规则模板（必填；支持 {key} 占位、* ? 通配、真 gzip 自动解压）</label>
+            <input v-model="form.join_file_pattern" :readonly="!editing" placeholder="如 EXT_{key}.txt 或 ref_*.txt" spellcheck="false" /></div>
+          <div class="field"><label>外联目录 A（留空 = A 源文件所在目录）</label>
+            <input v-model="form.join_dir_a" :readonly="!editing" placeholder="如 O:/Data/extA（可空）" spellcheck="false" /></div>
+          <div class="field"><label>外联目录 B（留空 = B 源文件所在目录）</label>
+            <input v-model="form.join_dir_b" :readonly="!editing" placeholder="如 O:/Data/extB（可空）" spellcheck="false" /></div>
+          <div class="field"><label>补充区标签（可空）</label>
+            <input v-model="form.join_label" :readonly="!editing" placeholder="如 客户信息" /></div>
+          <div class="field mono"><label>外联分隔符（留空默认源分隔符）</label>
+            <input v-model="form.join_delimiter" :readonly="!editing" placeholder="留空默认源分隔符" /></div>
+          <div class="field"><label>外联编码（留空 = auto）</label>
+            <input v-model="form.join_encoding" :readonly="!editing" placeholder="auto" /></div>
+          <div class="field mono"><label>外联尾部前缀（留空默认 |||||）</label>
+            <input v-model="form.join_trailer_prefix" :readonly="!editing" placeholder="留空默认 |||||" /></div>
+        </div>
       </div>
       <div class="field mono" style="margin-top:12px;">
         <label>按列正则替换（JSON，列 1-based）</label>
@@ -1743,7 +1882,7 @@ const ResultView = {
              kb, kbHtml, runKnowledgeAnalyze,
              sourceA, sourceB, goBack: () => emit("back"),
              notes, zoneNoteCounts, notesNonce, globalQ, globalApplied, globalNonce,
-             doGlobalSearch, clearGlobal, onSaveNote, scrollSyncOn, toggleScrollSync };
+             doGlobalSearch, clearGlobal, onSaveNote, scrollSyncOn, toggleScrollSync, linkSummaryLine };
   },
   template: `
   <div>
@@ -1833,6 +1972,10 @@ const ResultView = {
           </div>
           <div class="incr-line" v-if="meta.incr">⤴ 增量过滤（{{ incrText }}）：{{ sourceA }} {{ meta.incr.a_before }}→{{ meta.incr.a_after }} 行 · {{ sourceB }} {{ meta.incr.b_before }}→{{ meta.incr.b_after }} 行</div>
           <div class="incr-line" v-if="meta.dyn_warnings && meta.dyn_warnings.length">⚠ CTIS 动态栏位告警：{{ meta.dyn_warnings.join('；') }}</div>
+          <div class="join-line" v-if="meta.join">
+            {{ linkSummaryLine(meta.join, meta.join.mode === 'custom' ? '自定义格式' : meta.join.mode === 'textline' ? '普通文本' : '标准') }}
+            <span class="join-err" v-if="meta.join.error">⚠ {{ meta.join.error }}</span>
+          </div>
           <div style="margin-top:12px; font-size:12px; color:var(--text-soft);">
             触发时间 {{ fmtTime(meta.created_at) }} · 完成时间 {{ fmtTime(meta.finished_at) }}<span v-if="meta.started_at && meta.finished_at"> · ⏱ 耗时 {{ fmtDur(meta.finished_at - meta.started_at) }}</span><span v-if="meta.locked"> · 🔒 已锁定</span><br/>
             编码 {{ sourceA }}={{ meta.detected_encoding_a }} · {{ sourceB }}={{ meta.detected_encoding_b }}
@@ -1906,18 +2049,18 @@ const ResultView = {
                    :extra-exports="[
                      { url: '/api/jobs/' + jobId + '/export?mode=fields', label: '⬇ 仅差异栏位', title: '仅差异栏位导出：一条字段差异一行（键值/栏位号/栏位名/两侧取值）' },
                      { url: '/api/jobs/' + jobId + '/export?mode=collect', label: '⬇ 差异采集表(xlsx)', title: '差异采集对比案例 Excel（CollectComparisonCaseTemplate 20 列）' }]"
-                   :monitor-map="monitorMap" :cond-tips="condTips"
+                   :monitor-map="monitorMap" :cond-tips="condTips" :join="meta.join"
                    :supports-note="true" :notes="notes" :note-count="zoneNoteCounts.diff||0" :ext-query="globalQ" :ext-query-nonce="globalNonce" :notes-nonce="notesNonce" @save-note="onSaveNote" />
         <ZonePanel :job-id="jobId" zone="unmatched" label="⬛ 未匹配（仅单侧存在）" :total="zoneCounts.unmatched||0"
                    :skip-set="skipSet" :column-names="columnNames" :dyn-cols="dynCols" :source-a="sourceA" :source-b="sourceB" :open-by-default="false" :records-open="false" :page-size="10" :export-url="exportUrl('unmatched')"
-                   :monitor-map="monitorMap" :cond-tips="condTips"
+                   :monitor-map="monitorMap" :cond-tips="condTips" :join="meta.join"
                    :supports-note="true" :notes="notes" :note-count="zoneNoteCounts.unmatched||0" :ext-query="globalQ" :ext-query-nonce="globalNonce" :notes-nonce="notesNonce" @save-note="onSaveNote" />
         <ZonePanel :job-id="jobId" zone="equal" label="🟢 完全匹配（默认折叠）" :total="zoneCounts.equal||0"
                    :skip-set="skipSet" :column-names="columnNames" :dyn-cols="dynCols" :source-a="sourceA" :source-b="sourceB" :open-by-default="false" :records-open="false" :page-size="10" :export-url="exportUrl('equal')"
-                   :monitor-map="monitorMap" :cond-tips="condTips"
+                   :monitor-map="monitorMap" :cond-tips="condTips" :join="meta.join"
                    :supports-note="true" :notes="notes" :note-count="zoneNoteCounts.equal||0" :ext-query="globalQ" :ext-query-nonce="globalNonce" :notes-nonce="notesNonce" @save-note="onSaveNote" />
         <ZonePanel :job-id="jobId" zone="trailer" label="🔵 尾部信息对比" :total="zoneCounts.trailer||0"
-                   :skip-set="skipSet" :column-names="columnNames" :dyn-cols="dynCols" :source-a="sourceA" :source-b="sourceB" :open-by-default="true" :records-open="false" :page-size="10" :export-url="exportUrl('trailer')" />
+                   :skip-set="skipSet" :column-names="columnNames" :dyn-cols="dynCols" :source-a="sourceA" :source-b="sourceB" :open-by-default="true" :records-open="false" :page-size="10" :export-url="exportUrl('trailer')" :join="meta.join" />
       </template>
     </template>
   </div>`,
@@ -4130,7 +4273,7 @@ const CharRuler = {
 /* 报表行渲染：业务行按栏位双栏对照（差异栏位字符级高亮），表头/表尾整行对照。 */
 const ReportRowRec = {
   components: { CharRuler },
-  props: ["row", "sourceA", "sourceB", "section", "fieldNames", "monitorMap"],
+  props: ["row", "sourceA", "sourceB", "section", "fieldNames", "monitorMap", "join"],
   setup(props) {
     const isOpen = ref(false); // 条目一律默认收起，点击展开（含表头/表尾块）
     const { rootRef } = useScrollSync(); // A/B 两侧 .cv 横向滚动联动
@@ -4146,8 +4289,10 @@ const ReportRowRec = {
     const isLine = computed(() => maxLen.value === 1); // 整行对照（表头/表尾物理行 + 表体整行模式）
     const isFolded = computed(() => (props.row.a_raw || props.row.b_raw || "").includes("\n"));
     const diffSet = computed(() => new Set(props.row.diff_cols || []));
+    const hlSet = computed(() => { const s = new Set(props.row.diff_cols || []); for (const d of linkDiffSetOf(props.row)) s.add(d); return s; });
+    const linkHints = computed(() => linkHintsOf(props.row));
     const showLcol = computed(() => isLine.value && props.section === 'data'
-        && props.row.status === 'diff' && diffSet.value.size > 0); // 差异栏位左列仅业务区展示
+        && props.row.status === 'diff' && diffSet.value.size > 0); // 差异栏位左列仅业务区展示（外联差异不入左列）
     // 差异位标签：折行记录/表头表尾块差异位 = 物理行号「第N行」；业务行 = 导出映射「列号·列名」；
     // 关注栏位（字段类型 1~4）加 [X-YYYY] 前缀（需求 1.3）
     const colName = (c) => ((props.fieldNames || [])[c]) || ('栏位' + (c + 1));
@@ -4161,7 +4306,7 @@ const ReportRowRec = {
     };
     const diffLabelText = computed(() => (props.row.diff_cols || []).map(colLabel).join(', '));
     function segs(side, i) {
-      if (!diffSet.value.has(i)) {
+      if (!hlSet.value.has(i)) {
         return [{ text: (side === "a" ? aDisp.value : bDisp.value)[i] || "", cls: "" }];
       }
       const a = aDisp.value[i] || "";
@@ -4179,7 +4324,8 @@ const ReportRowRec = {
     const showRuler = computed(() => isLine.value && props.section === 'line');
     const rulerLen = computed(() => Math.max(((aDisp.value[0] || '') + '').length,
                                              ((bDisp.value[0] || '') + '').length));
-    return { isOpen, rootRef, toggle, maxLen, isLine, isFolded, isBlock, showLcol, diffSet, segs, statusLabel, aDisp, bDisp, colName, colLabel, diffLabelText, showRuler, rulerLen };
+    const lkDiffSet = computed(() => linkDiffSetOf(props.row));
+    return { isOpen, rootRef, toggle, maxLen, isLine, isFolded, isBlock, showLcol, diffSet, hlSet, lkDiffSet, segs, statusLabel, aDisp, bDisp, colName, colLabel, diffLabelText, showRuler, rulerLen, linkHints };
   },
   template: `
   <div class="rec" ref="rootRef" :class="['s-' + row.status, isOpen ? 'open' : '']">
@@ -4188,6 +4334,7 @@ const ReportRowRec = {
       <span class="key">{{ (row.key || '').split(String.fromCharCode(31)).join(':') }}<template v-if="isBlock && maxLen > 1">（1~{{ maxLen }}行）</template></span>
       <span class="tag" :class="row.status">{{ statusLabel(row.status) }}</span>
       <span class="meta" v-if="row.status==='diff' && row.diff_cols && row.diff_cols.length">{{ showLcol ? '差异栏位: ' + diffLabelText : '内容存在差异' }}</span>
+      <span v-for="(h, hi) in linkHints" :key="'lh' + hi" class="join-mark link-tag" :class="h.cls" :title="h.title">{{ h.text }}</span>
     </div>
     <div class="rec-body" :class="{ hscroll: isBlock }" v-if="isOpen">
       <div class="recgrid" :class="[{ 'with-lcol': showLcol }, { hblock: isBlock }]">
@@ -4198,10 +4345,10 @@ const ReportRowRec = {
           <div class="lcol" v-if="showLcol">
             <span class="lcol-item" v-for="c in row.diff_cols" :key="c" :title="colName(c)">{{ colLabel(c) }}</span>
           </div>
-          <div class="gcell col-a" :class="{ diff: diffSet.has(0) }">
+          <div class="gcell col-a" :class="{ diff: hlSet.has(0), 'link-diff': lkDiffSet.has(0) }">
             <span class="cv"><CharRuler v-if="showRuler && rulerLen" :len="rulerLen" /><span v-for="(s,si) in segs('a', 0)" :key="si" :class="s.cls">{{ s.text }}</span></span>
           </div>
-          <div class="gcell col-b" :class="{ diff: diffSet.has(0) }">
+          <div class="gcell col-b" :class="{ diff: hlSet.has(0), 'link-diff': lkDiffSet.has(0) }">
             <span class="cv"><CharRuler v-if="showRuler && rulerLen" :len="rulerLen" /><span v-for="(s,si) in segs('b', 0)" :key="si" :class="s.cls">{{ s.text }}</span></span>
           </div>
         </template>
@@ -4209,10 +4356,10 @@ const ReportRowRec = {
           <div class="ghdr">{{ sourceA || 'A' }}<span class="absent-note" v-if="!aDisp.length"> · 无此行</span></div>
           <div class="ghdr">{{ sourceB || 'B' }}<span class="absent-note" v-if="!bDisp.length"> · 无此行</span></div>
           <template v-for="i in maxLen" :key="i">
-            <div class="gcell col-a" :class="{ diff: diffSet.has(i-1) }">
+            <div class="gcell col-a" :class="{ diff: hlSet.has(i-1), 'link-diff': lkDiffSet.has(i-1) }">
               <template v-if="aDisp.length"><span class="ci">{{ i }}</span><span class="cv"><span v-if="aDisp[i-1] === undefined" class="absent-note">（无此行）</span><span v-else v-for="(s,si) in segs('a', i-1)" :key="si" :class="s.cls">{{ s.text }}</span></span></template>
             </div>
-            <div class="gcell col-b" :class="{ diff: diffSet.has(i-1) }">
+            <div class="gcell col-b" :class="{ diff: hlSet.has(i-1), 'link-diff': lkDiffSet.has(i-1) }">
               <template v-if="bDisp.length"><span class="ci">{{ i }}</span><span class="cv"><span v-if="bDisp[i-1] === undefined" class="absent-note">（无此行）</span><span v-else v-for="(s,si) in segs('b', i-1)" :key="si" :class="s.cls">{{ s.text }}</span></span></template>
             </div>
           </template>
@@ -4225,7 +4372,7 @@ const ReportRowRec = {
 /* 报表分区面板：懒加载分页读取某一 section/zone（base 可换 custom-jobs 等同构端点）。 */
 const ReportZone = {
   components: { ReportRowRec },
-  props: ["jobId", "section", "zone", "title", "tone", "defaultOpen", "sourceA", "sourceB", "base", "fieldNames", "monitorMap", "initialTotal"],
+  props: ["jobId", "section", "zone", "title", "tone", "defaultOpen", "sourceA", "sourceB", "base", "fieldNames", "monitorMap", "initialTotal", "join"],
   setup(props) {
     const apiBase = computed(() => props.base || "report-jobs");
     const open = ref(!!props.defaultOpen);
@@ -4265,7 +4412,7 @@ const ReportZone = {
     </div>
     <div class="zone-body" v-if="open">
       <div class="empty" v-if="!loading && !rows.length">（无记录）</div>
-      <ReportRowRec v-for="r in rows" :key="r.key + r.status" :row="r" :sourceA="sourceA" :sourceB="sourceB" :section="section" :field-names="fieldNames" :monitor-map="monitorMap" :cond-tips="condTips" />
+      <ReportRowRec v-for="r in rows" :key="r.key + r.status" :row="r" :sourceA="sourceA" :sourceB="sourceB" :section="section" :field-names="fieldNames" :monitor-map="monitorMap" :cond-tips="condTips" :join="join" />
       <div class="zone-pager" v-if="total > pageSize" @click.stop>
         <button class="mini-btn" :disabled="page<=1" @click="loadPage(page-1)">上一页</button>
         <span>{{ page }} / {{ totalPages }}</span>
@@ -4814,12 +4961,63 @@ const CustomPage = {
   emits: ["open-batch"],
   setup(props, { emit }) {
     const mode = ref("path");
-    const form = reactive({ start_pattern: "^\\{1:", end_pattern: "^-\\}", key_pattern: ":20:(\\S+)", scene_sort: "", dir_a: "", dir_b: "", label: "", source_a: "", source_b: "" });
+    const form = reactive({ start_pattern: "^\\{1:", end_pattern: "^-\\}", key_pattern: ":20:(\\S+)", scene_sort: "", dir_a: "", dir_b: "", label: "", source_a: "", source_b: "",
+      conf_name: "", join_enabled: false, join_key_pattern: "", join_scene61_key_pattern: "",
+      join_file_pattern: "", join_fetch_seq: "", join_target_key_seq: "", join_dir_a: "", join_dir_b: "",
+      join_label: "", join_delimiter: "", join_encoding: "", join_trailer_prefix: "" });
     const up = reactive({ files_a: [], files_b: [] });
     const busy = ref(false); const err = ref("");
     function onFiles(ev, target) { up[target] = Array.from(ev.target.files); }
     function useMt950() {
       form.start_pattern = "^\\{1:"; form.end_pattern = "^-\\}"; form.key_pattern = ":20:(\\S+)";
+    }
+    // ---- 自定义格式对比命名配置：载入 / 另存（/api/custom-configs）----
+    const JOIN_KEYS = CUSTOM_JOIN_FIELDS;
+    const cfList = ref([]); const cfPick = ref("");
+    async function loadCfList() {
+      try { cfList.value = (await api("/api/custom-configs")).configs || []; }
+      catch (e) { cfList.value = []; }
+    }
+    onMounted(loadCfList);
+    async function applyCf() {
+      if (!cfPick.value) { notify("请先选择要载入的自定义格式配置", "error"); return; }
+      try {
+        const c = (await api("/api/custom-configs/get?nickname=" + encodeURIComponent(cfPick.value))).config;
+        form.start_pattern = c.start_pattern || "";
+        form.end_pattern = c.end_pattern || "";
+        form.key_pattern = c.key_pattern || "";
+        form.scene_sort = c.scene_sort || "";
+        form.source_a = c.source_a || "";
+        form.source_b = c.source_b || "";
+        if (c.label) form.label = c.label;
+        form.conf_name = c.nickname || "";
+        form.join_enabled = !!c.join_enabled;
+        fillJoinForm(form, JOIN_KEYS, c, !!c.join_enabled);
+        notify("已载入配置「" + c.nickname + "」");
+      } catch (e) { notify(e.message, "error"); }
+    }
+    async function saveCf() {
+      const nick = await askInput({ title: "保存自定义格式对比配置",
+        message: "为当前段起止 / 主键 / 场次排序 / 关联补充命名配置",
+        value: form.conf_name || cfPick.value || "", placeholder: "配置名称" });
+      if (nick === null) return;
+      if (!nick.trim()) { notify("配置名称不能为空", "error"); return; }
+      try {
+        const body = { nickname: nick.trim(), start_pattern: form.start_pattern,
+          end_pattern: form.end_pattern, key_pattern: form.key_pattern, scene_sort: form.scene_sort,
+          source_a: form.source_a, source_b: form.source_b, label: form.label };
+        Object.assign(body, joinBodyFields(form, JOIN_KEYS));
+        await jpost("/api/custom-configs", body);
+        form.conf_name = nick.trim(); cfPick.value = nick.trim();
+        await loadCfList();
+        notify("配置已保存：" + nick.trim());
+      } catch (e) { notify(e.message, "error"); }
+    }
+    function joinPayload() {
+      return {
+        ...joinBodyFields(form, CUSTOM_JOIN_FIELDS),
+        conf_name: form.conf_name || null,
+      };
     }
     async function submitPath() {
       err.value = "";
@@ -4832,6 +5030,7 @@ const CustomPage = {
           key_pattern: form.key_pattern || null, scene_sort: form.scene_sort || null,
           dir_a: form.dir_a, dir_b: form.dir_b, label: form.label || null,
           source_a: form.source_a || null, source_b: form.source_b || null,
+          ...joinPayload(),
         });
         emit("open-batch", r.batch_id);
       } catch (e) { err.value = e.message; } finally { busy.value = false; }
@@ -4851,11 +5050,13 @@ const CustomPage = {
           key_pattern: form.key_pattern || null, scene_sort: form.scene_sort || null,
           dir_a: r.dir_a, dir_b: r.dir_b, label: form.label || null,
           source_a: form.source_a || null, source_b: form.source_b || null,
+          ...joinPayload(),
         });
         emit("open-batch", r2.batch_id);
       } catch (e) { err.value = e.message; } finally { busy.value = false; }
     }
-    return { mode, form, up, busy, err, submitPath, submitUpload, onFiles, useMt950, REPORT_STATUS, fmtTime };
+    return { mode, form, up, busy, err, submitPath, submitUpload, onFiles, useMt950, REPORT_STATUS, fmtTime,
+             cfList, cfPick, applyCf, saveCf };
   },
   template: `
   <div>
@@ -4866,6 +5067,15 @@ const CustomPage = {
         <div class="star-filter" style="margin-bottom:12px;">
           <button :class="{active: mode==='path'}" @click="mode='path'">📁 设置比对路径</button>
           <button :class="{active: mode==='upload'}" @click="mode='upload'">⬆ 上传文件对比</button>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:12px;flex-wrap:wrap;">
+          <span class="count">自定义格式配置：</span>
+          <select v-model="cfPick" style="min-width:220px;">
+            <option value="">（手填，不引用配置）</option>
+            <option v-for="c in cfList" :key="c.nickname" :value="c.nickname">{{ c.nickname }}</option>
+          </select>
+          <button class="mini-btn" @click="applyCf" :disabled="!cfPick" title="用所选命名配置覆盖下方全部字段（含关联补充）">📥 载入</button>
+          <button class="mini-btn" @click="saveCf" title="把当前表单（含关联补充）另存为命名配置，可在配置管理页维护">💾 保存为配置</button>
         </div>
         <div class="form-grid single">
           <label class="field">段起始匹配式（正则，必填；命中行 = 一段的开始）
@@ -4900,6 +5110,52 @@ const CustomPage = {
           <label class="field">B 来源名称（可选，替代“B”显示于总结报告）
             <input v-model="form.source_b" placeholder="默认 B，如 新线/X86" />
           </label>
+          <label class="field">配置名称（可选，记录到作业配置，供配置管理页识别）
+            <input v-model="form.conf_name" placeholder="如 MT950 对账标准配置" />
+          </label>
+        </div>
+        <div class="join-form-box">
+          <div class="jfb-head">🔗 文本连接对比 · 双向外联补充（可选，支持保存为命名配置复用）
+            <label style="display:inline-flex;align-items:center;gap:6px;margin-left:10px;font-weight:400;">
+              <input type="checkbox" v-model="form.join_enabled" />启用关联
+            </label>
+            <span class="hint">A、B 按各自目录与命名规则分别链接外联文本；补充内容追加在原文之后展示/导出，外联差异只高亮不改段状态与统计</span>
+          </div>
+          <div class="form-grid single" v-if="form.join_enabled">
+            <label class="field">关联键提取式（正则；对段内行查找首个命中取捕获组 1。留空 = 用段主键）
+              <input v-model="form.join_key_pattern" placeholder="如 :20:(\\S+)；可空用段主键" spellcheck="false" />
+            </label>
+            <label class="field">:61 场次关联键提取式（可选；跨段 :61 流水结果按此键提取，留空回退场次排序键）
+              <input v-model="form.join_scene61_key_pattern" placeholder="可空回退场排序键" spellcheck="false" />
+            </label>
+            <label class="field">命名规则模板（必填；支持 {key} 占位、* ? 通配、真 gzip 魔数解压；也可写带子目录的路径）
+              <input v-model="form.join_file_pattern" placeholder="如 REF_{key}.txt 或 ext_*.txt" spellcheck="false" />
+            </label>
+            <label class="field">取数列（外联文本 1-based 列号，多列用 / 分隔；必填）
+              <input v-model="form.join_fetch_seq" placeholder="如 2/3" />
+            </label>
+            <label class="field">外联内键栏位（外联文本 1-based 列号，按该列值 = 关联键过滤后取首条；留空 = 不按内键过滤直接取首条）
+              <input v-model="form.join_target_key_seq" placeholder="如 1（可空）" />
+            </label>
+            <label class="field">外联目录 A（留空 = A 源文本所在目录）
+              <input v-model="form.join_dir_a" placeholder="如 O:/Data/extA（可空）" spellcheck="false" />
+            </label>
+            <label class="field">外联目录 B（留空 = B 源文本所在目录）
+              <input v-model="form.join_dir_b" placeholder="如 O:/Data/extB（可空）" spellcheck="false" />
+            </label>
+            <label class="field">补充区标签（可选；显示在结果汇总与导出列名前缀）
+              <input v-model="form.join_label" placeholder="如 客户信息" />
+            </label>
+            <label class="field">外联分隔符（可选；留空默认「 | 」）
+              <input v-model="form.join_delimiter" placeholder="留空默认  |  " spellcheck="false" />
+            </label>
+            <label class="field">外联编码（可选；留空 = auto）
+              <input v-model="form.join_encoding" placeholder="auto / gb18030 / utf-8" spellcheck="false" />
+            </label>
+            <label class="field">外联尾部前缀（可选；留空默认 |||||）
+              <input v-model="form.join_trailer_prefix" placeholder="留空默认 |||||" spellcheck="false" />
+            </label>
+          </div>
         </div>
         <div class="btn-row" style="margin-top:10px;">
           <button v-if="mode==='path'" class="btn primary" :disabled="busy" @click="submitPath">{{ busy ? '提交中…' : '开始段对比' }}</button>
@@ -5049,13 +5305,40 @@ const CustomResultView = {
 
     // ---- 配置修改 + 重跑同昵称（需求⑤：单文本界面改配置后重跑本批次同昵称文本） ----
     const zoneNonce = ref(0);
-    const cfg = reactive({ start: "", end: "", key: "", scene_sort: "" });
+    const cfg = reactive({ start: "", end: "", key: "", scene_sort: "", conf_name: "", join_enabled: false,
+      join_key_pattern: "", join_scene61_key_pattern: "", join_file_pattern: "", join_fetch_seq: "",
+      join_target_key_seq: "", join_dir_a: "", join_dir_b: "", join_label: "", join_delimiter: "",
+      join_encoding: "", join_trailer_prefix: "" });
     const cfgEditing = ref(false); const cfgBusy = ref(false); const cfgErr = ref("");
+    const joinMeta = computed(() => (sum.value && sum.value.join_meta) || null);
     function fillCfg() {
-      cfg.start = s.value.start_pattern || "";
-      cfg.end = s.value.end_pattern || "";
-      cfg.key = s.value.key_pattern || "";
-      cfg.scene_sort = s.value.scene_sort || ""; // 摘要回显场次排序：重跑不改即沿用原配置
+      const sv = s.value || {};
+      const top = sum.value || {}; // 关联 echo 与 conf_name 在 summary 顶层（不在 summary 子对象内）
+      cfg.start = sv.start_pattern || "";
+      cfg.end = sv.end_pattern || "";
+      cfg.key = sv.key_pattern || "";
+      cfg.scene_sort = sv.scene_sort || "";
+      cfg.conf_name = top.conf_name || "";
+      cfg.join_enabled = !!top.join_enabled;
+      fillJoinForm(cfg, CUSTOM_JOIN_FIELDS, top, !!top.join_enabled);
+    }
+    async function saveAsCf() {
+      const nick = await askInput({ title: "保存为自定义格式对比配置",
+        message: "把当前作业的段起止 / 主键 / 场次排序 / 关联补充另存为命名配置",
+        value: cfg.conf_name || (sum.value && sum.value.label) || "", placeholder: "配置名称" });
+      if (nick === null) return;
+      if (!nick.trim()) { notify("配置名称不能为空", "error"); return; }
+      try {
+        const body = { nickname: nick.trim(), start_pattern: cfg.start, end_pattern: cfg.end,
+          key_pattern: cfg.key, scene_sort: cfg.scene_sort,
+          source_a: (sum.value && sum.value.source_a) || "", source_b: (sum.value && sum.value.source_b) || "",
+          label: (sum.value && sum.value.label) || "" };
+        Object.assign(body, joinBodyFields(cfg, CUSTOM_JOIN_FIELDS));
+        await jpost("/api/custom-configs", body);
+        cfg.conf_name = nick.trim();
+        if (sum.value) sum.value.conf_name = nick.trim();
+        notify("配置已保存：" + nick.trim());
+      } catch (e) { notify(e.message, "error"); }
     }
     async function rerunNicknames() {
       cfgErr.value = ""; cfgBusy.value = true;
@@ -5067,6 +5350,8 @@ const CustomResultView = {
         if (cfgEditing.value) {
           body.start = cfg.start; body.end = cfg.end; body.key = cfg.key;
           body.scene_sort = cfg.scene_sort;
+          body.conf_name = cfg.conf_name || null;
+          Object.assign(body, joinBodyFields(cfg, CUSTOM_JOIN_FIELDS));
         }
         const r = await jpost(`/api/custom-jobs/${props.jobId}/rerun-nicknames`, body);
         cfgEditing.value = false;
@@ -5078,7 +5363,7 @@ const CustomResultView = {
       finally { cfgBusy.value = false; }
     }
     return { sum, s, fileName, exportHref, REPORT_STATUS, sourceA, sourceB, scrollSyncOn, toggleScrollSync,
-             cfg, cfgEditing, cfgBusy, cfgErr, rerunNicknames, zoneNonce, goBack: () => emit("back") };
+             cfg, cfgEditing, cfgBusy, cfgErr, rerunNicknames, saveAsCf, zoneNonce, joinMeta, linkSummaryLine, goBack: () => emit("back") };
   },
   template: `
   <div v-if="sum">
@@ -5136,6 +5421,10 @@ const CustomResultView = {
           <div v-if="s.warnings && s.warnings.length" class="no-rule" style="margin-top:10px;">
             ⚠ 解析提示：{{ [...new Set(s.warnings)].join('；') }}
           </div>
+          <div v-if="joinMeta" class="join-line" style="margin-top:10px;">
+            {{ linkSummaryLine(joinMeta, '自定义格式') }}
+            <span class="join-err" v-if="joinMeta.error">⚠ {{ joinMeta.error }}</span>
+          </div>
         </div>
       </div>
 
@@ -5144,6 +5433,8 @@ const CustomResultView = {
           <div class="head-actions">
             <button v-if="!cfgEditing" class="mini-btn" @click="cfgEditing = true">编辑</button>
             <button v-else class="mini-btn" @click="cfgEditing = false">取消</button>
+            <button class="mini-btn" @click="saveAsCf" :disabled="cfgBusy"
+                    title="把当前作业配置（含关联补充）另存为命名配置，可在配置管理页维护">💾 保存为自定义配置</button>
             <button class="mini-btn" @click="rerunNicknames" :disabled="cfgBusy"
                     title="以当前配置重跑本批次所有同昵称的段对比任务（编辑后以修改后配置执行；进行中的任务自动跳过）">
               {{ cfgBusy ? '提交中…' : '↻ 重跑同昵称' }}</button>
@@ -5160,6 +5451,40 @@ const CustomResultView = {
             <div class="field mono"><label>场次排序（可空；① 1,21~36 ② /[0-9]{9}/）</label>
               <input v-model="cfg.scene_sort" :readonly="!cfgEditing"
                      placeholder="留空=不排序；多组用 ; 分隔" /></div>
+            <div class="field"><label>配置名称（可空，conf_name）</label>
+              <input v-model="cfg.conf_name" :readonly="!cfgEditing" placeholder="如 MT950 对账标准配置" /></div>
+          </div>
+          <div class="join-form-box" style="margin-top:10px;" v-if="cfgEditing || cfg.join_enabled">
+            <div class="jfb-head">🔗 文本连接对比 · 双向外联补充（差异只高亮，不改段状态与统计）
+              <label v-if="cfgEditing" style="display:inline-flex;align-items:center;gap:6px;margin-left:10px;font-weight:400;">
+                <input type="checkbox" v-model="cfg.join_enabled" />启用关联
+              </label>
+              <span class="hint">补充内容作为段尾新行追加展示；外联文件命名规则支持 {key} 占位</span>
+            </div>
+            <div class="form-grid" v-if="cfgEditing || cfg.join_enabled">
+              <div class="field mono"><label>关联键提取式（可空 = 用段主键）</label>
+                <input v-model="cfg.join_key_pattern" :readonly="!cfgEditing" placeholder="留空用段主键" spellcheck="false" /></div>
+              <div class="field mono"><label>:61 场次关联键提取式（可空回退场排序键）</label>
+                <input v-model="cfg.join_scene61_key_pattern" :readonly="!cfgEditing" placeholder="可空回退场排序键" spellcheck="false" /></div>
+              <div class="field mono"><label>命名规则模板（支持 {key}、通配）</label>
+                <input v-model="cfg.join_file_pattern" :readonly="!cfgEditing" placeholder="如 REF_{key}.txt" spellcheck="false" /></div>
+              <div class="field"><label>外联目录 A</label>
+                <input v-model="cfg.join_dir_a" :readonly="!cfgEditing" placeholder="可空" spellcheck="false" /></div>
+              <div class="field"><label>外联目录 B</label>
+                <input v-model="cfg.join_dir_b" :readonly="!cfgEditing" placeholder="可空" spellcheck="false" /></div>
+              <div class="field"><label>外联内键栏位（留空直接取首条）</label>
+                <input v-model="cfg.join_target_key_seq" :readonly="!cfgEditing" placeholder="如 1" /></div>
+              <div class="field"><label>取数列（多列 / 分隔）</label>
+                <input v-model="cfg.join_fetch_seq" :readonly="!cfgEditing" placeholder="如 2/3" /></div>
+              <div class="field"><label>补充区标签（可空）</label>
+                <input v-model="cfg.join_label" :readonly="!cfgEditing" placeholder="如 客户信息" /></div>
+              <div class="field"><label>外联分隔符（可空默认「 | 」）</label>
+                <input v-model="cfg.join_delimiter" :readonly="!cfgEditing" placeholder="留空默认  |  " spellcheck="false" /></div>
+              <div class="field"><label>外联编码（可空 = auto）</label>
+                <input v-model="cfg.join_encoding" :readonly="!cfgEditing" placeholder="auto" spellcheck="false" /></div>
+              <div class="field"><label>外联尾部前缀（可空默认 |||||）</label>
+                <input v-model="cfg.join_trailer_prefix" :readonly="!cfgEditing" placeholder="留空默认 |||||" spellcheck="false" /></div>
+            </div>
           </div>
           <div v-if="cfgErr" class="error-box" style="margin-top:8px;">{{ cfgErr }}</div>
           <p class="hint" style="margin:8px 0 0;">场次排序语法：①「行号,起~止」（段内第 N 行的字符区间，多组用 ; 分隔）；②「/正则/」（场次块内首个命中，取捕获组1或整命中）。标签行（:61:、:62F:、:28C: 等）各自成块，块 = 标签行 + 其后续非标签行（续行）；仅同标签的连续块（如各 :61: 块）之间重排，其他块相对顺序不变。配置了主键 + 场次排序时，额外生成独立的「跨段 :61 流水核对」结果区：以（归属主键, 场次排序键提取值）为流水身份跨段配对；流水号/归属缺失的块单侧输出，同组重复时先消去完全相同的块、余量按差异行数最少优先配对，仍余下的记单侧不匹配。</p>
@@ -5167,19 +5492,19 @@ const CustomResultView = {
       </div>
 
       <ReportZone :job-id="jobId" base="custom-jobs" section="segment" zone="diff" title="段差异（主键相同、内容不同）" tone="diff"
-                  :default-open="true" :source-a="sourceA" :source-b="sourceB" :initial-total="s ? s.diff : null" :key="'cd' + jobId + '-' + zoneNonce" />
+                  :default-open="true" :source-a="sourceA" :source-b="sourceB" :initial-total="s ? s.diff : null" :join="joinMeta" :key="'cd' + jobId + '-' + zoneNonce" />
       <ReportZone :job-id="jobId" base="custom-jobs" section="segment" zone="unmatched" title="段 · 单侧不匹配（按主键配对后多余/缺失）" tone="unmatched"
-                  :default-open="true" :source-a="sourceA" :source-b="sourceB" :initial-total="s ? (s.only_a + s.only_b) : null" :key="'cu' + jobId + '-' + zoneNonce" />
+                  :default-open="true" :source-a="sourceA" :source-b="sourceB" :initial-total="s ? (s.only_a + s.only_b) : null" :join="joinMeta" :key="'cu' + jobId + '-' + zoneNonce" />
       <ReportZone :job-id="jobId" base="custom-jobs" section="segment" zone="equal" title="段 · 完全一致" tone="equal"
-                  :default-open="false" :source-a="sourceA" :source-b="sourceB" :initial-total="s ? s.equal : null" :key="'ce' + jobId + '-' + zoneNonce" />
+                  :default-open="false" :source-a="sourceA" :source-b="sourceB" :initial-total="s ? s.equal : null" :join="joinMeta" :key="'ce' + jobId + '-' + zoneNonce" />
       <template v-if="s.scene61">
         <ReportZone :job-id="jobId" base="custom-jobs" section="scene61" zone="diff" title="跨段 :61 流水 · 有差异（按归属主键+流水号配对）" tone="diff"
-                    :default-open="true" :source-a="sourceA" :source-b="sourceB" :initial-total="s.scene61.diff" :key="'6d' + jobId + '-' + zoneNonce" />
+                    :default-open="true" :source-a="sourceA" :source-b="sourceB" :initial-total="s.scene61.diff" :join="joinMeta" :key="'6d' + jobId + '-' + zoneNonce" />
         <ReportZone :job-id="jobId" base="custom-jobs" section="scene61" zone="unmatched" title="跨段 :61 流水 · 单侧不匹配（流水号/归属缺失，或重复身份余量）" tone="unmatched"
                     :default-open="true" :source-a="sourceA" :source-b="sourceB"
-                    :initial-total="s.scene61.only_a + s.scene61.only_b" :key="'6u' + jobId + '-' + zoneNonce" />
+                    :initial-total="s.scene61.only_a + s.scene61.only_b" :join="joinMeta" :key="'6u' + jobId + '-' + zoneNonce" />
         <ReportZone :job-id="jobId" base="custom-jobs" section="scene61" zone="equal" title="跨段 :61 流水 · 完全一致" tone="equal"
-                    :default-open="false" :source-a="sourceA" :source-b="sourceB" :initial-total="s.scene61.equal" :key="'6e' + jobId + '-' + zoneNonce" />
+                    :default-open="false" :source-a="sourceA" :source-b="sourceB" :initial-total="s.scene61.equal" :join="joinMeta" :key="'6e' + jobId + '-' + zoneNonce" />
       </template>
     </template>
   </div>
@@ -5193,7 +5518,8 @@ const TextLinePage = {
   setup(props, { emit }) {
     const mode = ref("path");
     const form = reactive({ key_positions: "", file_regex: "", group: "", encoding_a: "auto", encoding_b: "auto",
-                            dir_a: "", dir_b: "", label: "", source_a: "", source_b: "" });
+                            dir_a: "", dir_b: "", label: "", source_a: "", source_b: "", join_enabled: false });
+    COMMON_JOIN_FIELDS.forEach(k => { form[k] = ""; });
     const up = reactive({ files_a: [], files_b: [] });
     const busy = ref(false); const err = ref("");
     const cfgs = ref([]); const cfgNick = ref("");
@@ -5215,6 +5541,19 @@ const TextLinePage = {
       form.source_a = c.source_a || "";
       form.source_b = c.source_b || "";
       if (c.label) form.label = c.label;
+      const j = c.join || null;
+      form.join_enabled = !!(j && (j.file_pattern || j.filePattern));
+      if (j && form.join_enabled) {
+        form.join_file_pattern = j.file_pattern || j.filePattern || "";
+        form.join_fetch_seq = seqFromCols(j.fetch_columns || j.fetchColumns);
+        form.join_target_key_seq = seqFromCols(j.target_key_columns || j.targetKeyColumns);
+        form.join_dir_a = j.dir_a || j.dirA || "";
+        form.join_dir_b = j.dir_b || j.dirB || "";
+        form.join_label = j.label || "";
+        form.join_delimiter = j.delimiter || "";
+        form.join_encoding = j.encoding || "";
+        form.join_trailer_prefix = j.trailer_prefix || j.trailerPrefix || "";
+      } else fillJoinForm(form, COMMON_JOIN_FIELDS, null, false);
       err.value = "";
       notify("已载入配置「" + c.nickname + "」");
     }
@@ -5233,6 +5572,7 @@ const TextLinePage = {
           file_regex: form.file_regex || "", group_name: form.group || "",
           encoding_a: form.encoding_a || "auto", encoding_b: form.encoding_b || "auto",
           source_a: form.source_a || "", source_b: form.source_b || "", label: form.label || "",
+          ...joinBodyFields(form, COMMON_JOIN_FIELDS),
         });
         cfgNick.value = nick.trim();
         await loadConfigs();
@@ -5258,6 +5598,7 @@ const TextLinePage = {
         encoding_a: form.encoding_a || null, encoding_b: form.encoding_b || null,
         dir_a: dirA, dir_b: dirB, label: form.label || null,
         source_a: form.source_a || null, source_b: form.source_b || null,
+        ...joinBodyFields(form, COMMON_JOIN_FIELDS),
       };
     }
     async function submitPath() {
@@ -5356,6 +5697,43 @@ const TextLinePage = {
           <label class="field">B 来源名称（可选，替代“B”显示于总结报告）
             <input v-model="form.source_b" placeholder="默认 B，如 新线/X86" :disabled="groupMode" />
           </label>
+        </div>
+        <div class="join-form-box" :class="{ 'is-dim': groupMode }" style="margin-top:10px;" v-if="!groupMode || form.join_enabled">
+          <div class="jfb-head">🔗 文本连接对比 · 双向外联补充（可选，随命名配置保存复用）
+            <label style="display:inline-flex;align-items:center;gap:6px;margin-left:10px;font-weight:400;">
+              <input type="checkbox" v-model="form.join_enabled" :disabled="groupMode" />启用关联
+            </label>
+            <span class="hint">以行主键在各侧外联目录按命名规则匹配外联文本；补充内容作为原文下方的新行展示，外联差异只高亮不改变行状态与计数</span>
+          </div>
+          <div class="form-grid" v-if="form.join_enabled">
+            <label class="field">命名规则模板（必填；支持 {key} 占位、* ? 通配、真 gzip 解压）
+              <input v-model="form.join_file_pattern" :disabled="groupMode" placeholder="如 REF_{key}.txt" spellcheck="false" />
+            </label>
+            <label class="field">取数列（外联文本 1-based 列号，多列 / 分隔；必填）
+              <input v-model="form.join_fetch_seq" :disabled="groupMode" placeholder="如 2/3" />
+            </label>
+            <label class="field">外联内键栏位（外联文本 1-based 列号；留空 = 不按内键过滤直接取首条）
+              <input v-model="form.join_target_key_seq" :disabled="groupMode" placeholder="如 1（可空）" />
+            </label>
+            <label class="field">补充区标签（可空）
+              <input v-model="form.join_label" :disabled="groupMode" placeholder="如 客户信息" />
+            </label>
+            <label class="field">外联目录 A（留空 = A 文本所在目录）
+              <input v-model="form.join_dir_a" :disabled="groupMode" placeholder="可空" spellcheck="false" />
+            </label>
+            <label class="field">外联目录 B（留空 = B 文本所在目录）
+              <input v-model="form.join_dir_b" :disabled="groupMode" placeholder="可空" spellcheck="false" />
+            </label>
+            <label class="field">外联分隔符（留空默认「 | 」）
+              <input v-model="form.join_delimiter" :disabled="groupMode" placeholder="留空默认  |  " spellcheck="false" />
+            </label>
+            <label class="field">外联编码（留空 = auto）
+              <input v-model="form.join_encoding" :disabled="groupMode" placeholder="auto" spellcheck="false" />
+            </label>
+            <label class="field">外联尾部前缀（留空默认 |||||）
+              <input v-model="form.join_trailer_prefix" :disabled="groupMode" placeholder="留空默认 |||||" spellcheck="false" />
+            </label>
+          </div>
         </div>
         <div class="btn-row" style="margin-top:4px;">
           <button v-if="mode==='path'" class="btn primary" :disabled="busy" @click="submitPath">{{ busy ? '提交中…' : (groupMode ? '按配置组开始比对' : '开始整行比对') }}</button>
@@ -5513,12 +5891,17 @@ const TextLineResultView = {
     const sourceB = computed(() => (sum.value && sum.value.source_b) || "B");
 
     // ---- 配置修改 + 重跑（需求⑤：普通文本对比 → 重跑批次下全部文本对比任务） ----
-    const cfg = reactive({ key_positions: "", encoding_a: "auto", encoding_b: "auto" });
+    const cfg = reactive({ key_positions: "", encoding_a: "auto", encoding_b: "auto", join_enabled: false });
+    COMMON_JOIN_FIELDS.forEach(k => { cfg[k] = ""; });
     const cfgEditing = ref(false); const cfgBusy = ref(false); const cfgErr = ref("");
+    const joinMeta = computed(() => (sum.value && sum.value.join_meta) || null);
     function fillCfg() {
-      cfg.key_positions = s.value.key_positions || "";
+      cfg.key_positions = s.value.key_positions || (sum.value && sum.value.key_positions) || "";
       cfg.encoding_a = s.value.encoding_a || "auto";
       cfg.encoding_b = s.value.encoding_b || "auto";
+      const top = sum.value || {};
+      cfg.join_enabled = !!top.join_enabled;
+      fillJoinForm(cfg, COMMON_JOIN_FIELDS, top, !!top.join_enabled);
     }
     async function rerunBatch() {
       cfgErr.value = ""; cfgBusy.value = true;
@@ -5527,11 +5910,13 @@ const TextLineResultView = {
             + (cfgEditing.value ? "将以下方修改后的配置执行，各任务旧结果清空。" : "各任务旧结果将被清空。"),
             { okText: "重跑" });
         if (!ok) return;
-        const r = await jpost(`/api/textline-jobs/${props.jobId}/rerun-nicknames`, {
+        const body = {
           key_positions: cfgEditing.value ? cfg.key_positions : null,
           encoding_a: cfgEditing.value ? cfg.encoding_a : null,
           encoding_b: cfgEditing.value ? cfg.encoding_b : null,
-        });
+        };
+        if (cfgEditing.value) Object.assign(body, joinBodyFields(cfg, COMMON_JOIN_FIELDS));
+        const r = await jpost(`/api/textline-jobs/${props.jobId}/rerun-nicknames`, body);
         cfgEditing.value = false;
         notify("已重跑本批次 " + (r.count || 0) + " 个文本对比任务"
             + ((r.skipped_running || []).length ? "（进行中的已跳过）" : ""), "ok");
@@ -5541,7 +5926,7 @@ const TextLineResultView = {
       finally { cfgBusy.value = false; }
     }
     return { sum, s, fileName, exportHref, REPORT_STATUS, sourceA, sourceB, scrollSyncOn, toggleScrollSync,
-             cfg, cfgEditing, cfgBusy, cfgErr, rerunBatch, zoneNonce, goBack: () => emit("back") };
+             cfg, cfgEditing, cfgBusy, cfgErr, rerunBatch, zoneNonce, joinMeta, linkSummaryLine, goBack: () => emit("back") };
   },
   template: `
   <div v-if="sum">
@@ -5578,6 +5963,10 @@ const TextLineResultView = {
             <div>主键区间：<code>{{ s.key_positions || '（未配置：整行作主键）' }}</code>；编码 {{ sourceA }}/{{ sourceB }}：<code>{{ s.encoding_a }} / {{ s.encoding_b }}</code></div>
             <div v-if="s.warnings && s.warnings.length" style="margin-top:4px;">⚠ {{ [...new Set(s.warnings)].join('；') }}</div>
           </div>
+          <div v-if="joinMeta" class="join-line" style="margin-top:8px;">
+            {{ linkSummaryLine(joinMeta, '普通文本') }}
+            <span class="join-err" v-if="joinMeta.error">⚠ {{ joinMeta.error }}</span>
+          </div>
         </div>
       </div>
 
@@ -5600,17 +5989,42 @@ const TextLineResultView = {
             <div class="field"><label>编码 {{ sourceB }}</label>
               <select v-model="cfg.encoding_b" :disabled="!cfgEditing"><option>auto</option><option>utf-8</option><option>gbk</option><option>gb18030</option><option>latin-1</option></select></div>
           </div>
+          <div class="join-form-box" style="margin-top:10px;" v-if="cfgEditing || cfg.join_enabled">
+            <div class="jfb-head">🔗 文本连接对比 · 双向外联补充（差异只高亮，不改行状态）
+              <label v-if="cfgEditing" style="margin-left:8px;font-weight:400;"><input type="checkbox" v-model="cfg.join_enabled" />启用关联</label>
+            </div>
+            <div class="form-grid" v-if="cfgEditing || cfg.join_enabled">
+              <div class="field mono"><label>命名规则模板（支持 {key}）</label>
+                <input v-model="cfg.join_file_pattern" :readonly="!cfgEditing" placeholder="如 REF_{key}.txt" spellcheck="false" /></div>
+              <div class="field mono"><label>取数列（多列 / 分隔）</label>
+                <input v-model="cfg.join_fetch_seq" :readonly="!cfgEditing" placeholder="如 2/3" /></div>
+              <div class="field"><label>外联内键栏位（可空 = 取首条）</label>
+                <input v-model="cfg.join_target_key_seq" :readonly="!cfgEditing" placeholder="如 1" /></div>
+              <div class="field"><label>外联目录 A</label>
+                <input v-model="cfg.join_dir_a" :readonly="!cfgEditing" placeholder="可空" spellcheck="false" /></div>
+              <div class="field"><label>外联目录 B</label>
+                <input v-model="cfg.join_dir_b" :readonly="!cfgEditing" placeholder="可空" spellcheck="false" /></div>
+              <div class="field"><label>外联分隔符（默认「 | 」）</label>
+                <input v-model="cfg.join_delimiter" :readonly="!cfgEditing" placeholder="留空默认  |  " spellcheck="false" /></div>
+              <div class="field"><label>外联编码</label>
+                <input v-model="cfg.join_encoding" :readonly="!cfgEditing" placeholder="auto" spellcheck="false" /></div>
+              <div class="field"><label>外联尾部前缀</label>
+                <input v-model="cfg.join_trailer_prefix" :readonly="!cfgEditing" placeholder="留空默认 |||||" spellcheck="false" /></div>
+              <div class="field"><label>补充区标签</label>
+                <input v-model="cfg.join_label" :readonly="!cfgEditing" placeholder="可空" /></div>
+            </div>
+          </div>
           <div v-if="cfgErr" class="error-box" style="margin-top:8px;">{{ cfgErr }}</div>
           <p class="hint" style="margin:8px 0 0;">重跑作用于本批次下全部普通文本对比任务（各任务 A/B 来源命名保留）；仅修改单任务请用「普通文本比对」页重新提交。</p>
         </div>
       </div>
 
       <ReportZone :job-id="jobId" base="textline-jobs" section="line" zone="diff" title="行差异（主键相同、内容不同，逐字符高亮）" tone="diff"
-                  :default-open="true" :source-a="sourceA" :source-b="sourceB" :initial-total="s ? s.diff : null" :key="'td' + jobId + '-' + zoneNonce" />
+                  :default-open="true" :source-a="sourceA" :source-b="sourceB" :initial-total="s ? s.diff : null" :join="joinMeta" :key="'td' + jobId + '-' + zoneNonce" />
       <ReportZone :job-id="jobId" base="textline-jobs" section="line" zone="unmatched" title="行 · 单侧不匹配（仅一侧有）" tone="unmatched"
-                  :default-open="true" :source-a="sourceA" :source-b="sourceB" :initial-total="s ? (s.only_a + s.only_b) : null" :key="'tu' + jobId + '-' + zoneNonce" />
+                  :default-open="true" :source-a="sourceA" :source-b="sourceB" :initial-total="s ? (s.only_a + s.only_b) : null" :join="joinMeta" :key="'tu' + jobId + '-' + zoneNonce" />
       <ReportZone :job-id="jobId" base="textline-jobs" section="line" zone="equal" title="行 · 完全一致" tone="equal"
-                  :default-open="false" :source-a="sourceA" :source-b="sourceB" :initial-total="s ? s.equal : null" :key="'te' + jobId + '-' + zoneNonce" />
+                  :default-open="false" :source-a="sourceA" :source-b="sourceB" :initial-total="s ? s.equal : null" :join="joinMeta" :key="'te' + jobId + '-' + zoneNonce" />
     </template>
   </div>
   <div v-else class="loading">加载中…</div>`,
@@ -5746,16 +6160,75 @@ const ConfigManagePage = {
       } catch (e) { notify("删除失败: " + e.message, "err"); }
     }
 
+    // ---- 配置弹框列名提示（主键/跳过序列 ⓘ：列号 → 列名）----
+    // 优先级与对比作业注入列名一致：配置自带 COLS → 昵称命中源系统字段配置 → 文件名通配宽匹配。
+    // 按需单表查询 + 结果缓存（进行中的请求也复用）：800 表 / 万级栏位规模下不随配置列表全量下发。
+    const modalNames = ref([]);        // 当前弹框 0-based 列名
+    const modalNamesInfo = ref("");    // 来源说明（弹框内提示）
+    let modalOwnCols = null;           // 配置自带 COLS（编辑 / 带入条目时）
+    const colNamesCache = {};          // "昵称\0通配名" -> Promise<{report_id, matched_by, names}>
+    let namesToken = 0;                // 过期响应丢弃（昵称连续修改 / 弹框切换）
+    let namesTimer = null;
+    async function loadModalNames() {
+      const token = ++namesToken;
+      const nick = (cfgModal.form.nickname || "").trim();
+      const glob = (cfgModal.form.file_glob || "").trim();
+      const own = Array.isArray(modalOwnCols) && modalOwnCols.some(n => n) ? modalOwnCols : null;
+      if (own) {
+        modalNames.value = own;
+        modalNamesInfo.value = "取自配置自带列名 COLS（" + own.length + " 列）";
+        return;
+      }
+      modalNames.value = [];
+      // 昵称为空且通配名为纯通配符（* / ?）时无法定位表：不请求
+      if (!nick && (!glob || /^[?*]+$/.test(glob))) { modalNamesInfo.value = "填写昵称后自动解析列名"; return; }
+      const key = nick + "\u0000" + glob;
+      let p = colNamesCache[key];
+      if (!p) {
+        modalNamesInfo.value = "列名解析中…";
+        const ps = new URLSearchParams();
+        if (nick) ps.set("nickname", nick);
+        if (glob) ps.set("file_glob", glob);
+        p = colNamesCache[key] = api("/api/configs/column-names?" + ps.toString());
+      }
+      let hit;
+      try { hit = await p; }
+      catch (e) { delete colNamesCache[key]; hit = { names: [], report_id: null, matched_by: null }; } // 失败不缓存：下次重试
+      if (token !== namesToken) return; // 昵称/通配名已变或弹框已切换：丢弃过期响应
+      const names = hit.names || [];
+      modalNames.value = names;
+      modalNamesInfo.value = names.length
+        ? "取自已导入的源系统字段配置 " + hit.report_id + "（"
+          + (hit.matched_by === "file_glob" ? "按文件名通配匹配" : "按昵称匹配") + "，" + names.length + " 列）"
+        : "未找到列名映射（配置无 COLS，且昵称 / 文件名通配未命中已导入的源系统字段配置）";
+    }
+    function watchModalNames() { // 弹框内改昵称/通配名：防抖重新解析
+      clearTimeout(namesTimer);
+      namesTimer = setTimeout(() => { if (cfgModal.open) loadModalNames(); }, 350);
+    }
+    const CFG_JOIN_EMPTY = (() => { const o = { join_enabled: false, trim_space: false }; STD_JOIN_FIELDS.forEach(k => { o[k] = ""; }); return o; })();
+    function cfgJoinEcho(c) {
+      const en = !!(c && c.join_enabled);
+      const o = { join_enabled: en, trim_space: !!(c && c.trim_space) };
+      STD_JOIN_FIELDS.forEach(k => { o[k] = (en && c[k] != null) ? c[k] : ""; });
+      if (en) {
+        o.join_delimiter = c.join_delimiter != null ? c.join_delimiter : "";
+        o.join_trailer_prefix = c.join_trailer_prefix != null ? c.join_trailer_prefix : "";
+      }
+      return o;
+    }
     const cfgModal = reactive({ open: false, mode: "new", err: "", origin: null,
       form: { nickname: "", file_glob: "*", key_seq: "", omit_seq: "", delimiter: " | ",
               source_a: "A", source_b: "B", pri_seq: "", addmod: "", target: "current.conf",
-              cond_groups: [] } });
+              cond_groups: [], ...CFG_JOIN_EMPTY } });
+    watch(() => [cfgModal.form.nickname, cfgModal.form.file_glob], watchModalNames);
     function newConfig() {
       cfgModal.mode = "new"; cfgModal.err = ""; cfgModal.origin = null;
       Object.assign(cfgModal.form, { nickname: "", file_glob: "*", key_seq: "", omit_seq: "",
         delimiter: " | ", trailer_prefix: "|||||", encoding_a: "auto", encoding_b: "auto",
         source_a: "A", source_b: "B", pri_seq: "", addmod: "", target: "current.conf",
-        cond_groups: [] });
+        cond_groups: [], ...CFG_JOIN_EMPTY });
+      modalOwnCols = null; loadModalNames();
       cfgModal.open = true;
     }
     // 勘误③：带入 current.conf 已有条目的完整配置 → 编辑后保存进新文件（供同一文本按不同配置对比）
@@ -5769,7 +6242,8 @@ const ConfigManagePage = {
         encoding_a: e.encoding_a || "auto", encoding_b: e.encoding_b || "auto",
         source_a: e.source_a || "A", source_b: e.source_b || "B",
         pri_seq: e.pri_seq || "", addmod: e.addmod || "", target: targetFile,
-        cond_groups: condDefsToGroups(e.cond_defs) });
+        cond_groups: condDefsToGroups(e.cond_defs), ...cfgJoinEcho(e) });
+      modalOwnCols = e.column_names || null; loadModalNames();
       cfgModal.open = true;
     }
     function editConfig(c) {
@@ -5788,7 +6262,8 @@ const ConfigManagePage = {
         encoding_a: c.encoding_a || "auto", encoding_b: c.encoding_b || "auto",
         source_a: c.source_a || "A", source_b: c.source_b || "B",
         pri_seq: c.pri_seq || "", addmod: c.addmod || "", target: tgt,
-        cond_groups: condDefsToGroups(c.cond_defs) });
+        cond_groups: condDefsToGroups(c.cond_defs), ...cfgJoinEcho(c) });
+      modalOwnCols = c.column_names || null; loadModalNames();
       cfgModal.open = true;
     }
     // 条件对比组编辑：组级增删/上下移 + 组内子规则增删/上下移（顺序 = 路由优先级）
@@ -5821,6 +6296,8 @@ const ConfigManagePage = {
         // 需求⑦：编辑模式携带来源文件+行号 → 后端按行精准覆盖原行（另存为/新增不带）
         source_file: cfgModal.mode === "edit" && cfgModal.origin ? cfgModal.origin.file : null,
         source_line: cfgModal.mode === "edit" && cfgModal.origin ? cfgModal.origin.line : null,
+        ...joinBodyFields(cfgModal.form, STD_JOIN_FIELDS, cfgModal.form.join_enabled),
+        trim_space: !!cfgModal.form.trim_space,
       };
     }
     async function saveConfig() {
@@ -5921,11 +6398,13 @@ const ConfigManagePage = {
     onMounted(loadTlConfigs);
     const tlModal = reactive({ open: false, mode: "new", err: "",
       form: { nickname: "", group_name: "", file_regex: "", key_positions: "",
-              encoding_a: "auto", encoding_b: "auto", source_a: "", source_b: "" } });
+              encoding_a: "auto", encoding_b: "auto", source_a: "", source_b: "", join_enabled: false } });
+    COMMON_JOIN_FIELDS.forEach(k => { tlModal.form[k] = ""; });
     function newTlConfig() {
       tlModal.mode = "new"; tlModal.err = "";
       Object.assign(tlModal.form, { nickname: "", group_name: "", file_regex: "", key_positions: "",
-        encoding_a: "auto", encoding_b: "auto", source_a: "", source_b: "" });
+        encoding_a: "auto", encoding_b: "auto", source_a: "", source_b: "", join_enabled: false });
+      fillJoinForm(tlModal.form, COMMON_JOIN_FIELDS, null, false);
       tlModal.open = true;
     }
     function editTlConfig(c) {
@@ -5934,13 +6413,29 @@ const ConfigManagePage = {
         file_regex: c.file_regex || "", key_positions: c.key_positions || "",
         encoding_a: c.encoding_a || "auto", encoding_b: c.encoding_b || "auto",
         source_a: c.source_a || "", source_b: c.source_b || "" });
+      const j = c.join || null;
+      const en = !!(j && (j.file_pattern || j.filePattern));
+      tlModal.form.join_enabled = en;
+      if (j && en) {
+        tlModal.form.join_file_pattern = j.file_pattern || j.filePattern || "";
+        tlModal.form.join_fetch_seq = seqFromCols(j.fetch_columns || j.fetchColumns);
+        tlModal.form.join_target_key_seq = seqFromCols(j.target_key_columns || j.targetKeyColumns);
+        tlModal.form.join_dir_a = j.dir_a || j.dirA || "";
+        tlModal.form.join_dir_b = j.dir_b || j.dirB || "";
+        tlModal.form.join_label = j.label || "";
+        tlModal.form.join_delimiter = j.delimiter || "";
+        tlModal.form.join_encoding = j.encoding || "";
+        tlModal.form.join_trailer_prefix = j.trailer_prefix || j.trailerPrefix || "";
+      } else fillJoinForm(tlModal.form, COMMON_JOIN_FIELDS, null, false);
       tlModal.open = true;
     }
     async function saveTlConfig() {
       tlModal.err = "";
       if (!tlModal.form.nickname.trim()) { tlModal.err = "昵称不能为空"; return; }
       try {
-        await jpost("/api/textline-configs", JSON.parse(JSON.stringify(tlModal.form)));
+        const body = Object.assign({}, tlModal.form, joinBodyFields(tlModal.form, COMMON_JOIN_FIELDS));
+        delete body.join_enabled;
+        await jpost("/api/textline-configs", body);
         tlModal.open = false; loadTlConfigs();
         notify("普通文本比对配置「" + tlModal.form.nickname + "」已保存");
       } catch (e) { tlModal.err = "保存失败: " + e.message; }
@@ -5954,13 +6449,102 @@ const ConfigManagePage = {
       } catch (e) { notify("删除失败: " + e.message, "err"); }
     }
 
+    // ---- 自定义格式对比命名配置（独立存储 custom_format_configs.jsonl；含 join 配置）----
+    const cfConfigs = ref([]); const cfErr = ref(""); const cfBusy = ref(false);
+    async function loadCfConfigs() {
+      cfBusy.value = true;
+      try { cfConfigs.value = (await api("/api/custom-configs")).configs || []; cfErr.value = ""; }
+      catch (e) { cfErr.value = e.message; }
+      finally { cfBusy.value = false; }
+    }
+    onMounted(loadCfConfigs);
+    const CF_JOIN_KEYS = CUSTOM_JOIN_FIELDS;
+    function cfEmptyJoin() {
+      const o = { join_enabled: false };
+      CF_JOIN_KEYS.forEach(k => { o[k] = ""; });
+      return o;
+    }
+    function cfJoinEcho(c) {
+      const o = cfEmptyJoin();
+      if (c && c.join_enabled) {
+        o.join_enabled = true;
+        CF_JOIN_KEYS.forEach(k => { o[k] = c[k] != null ? c[k] : ""; });
+      }
+      return o;
+    }
+    const cfModal = reactive({ open: false, mode: "new", err: "",
+      form: { nickname: "", start_pattern: "^\\{1:", end_pattern: "^-\\}", key_pattern: ":20:(\\S+)",
+              scene_sort: "", source_a: "", source_b: "", label: "", ...cfEmptyJoin() } });
+    function newCfConfig() {
+      cfModal.mode = "new"; cfModal.err = "";
+      Object.assign(cfModal.form, { nickname: "", start_pattern: "^\\{1:", end_pattern: "^-\\}",
+        key_pattern: ":20:(\\S+)", scene_sort: "", source_a: "", source_b: "", label: "", ...cfEmptyJoin() });
+      cfModal.open = true;
+    }
+    function editCfConfig(c) {
+      cfModal.mode = "edit"; cfModal.err = "";
+      Object.assign(cfModal.form, {
+        nickname: c.nickname || "", start_pattern: c.start_pattern || "", end_pattern: c.end_pattern || "",
+        key_pattern: c.key_pattern || "", scene_sort: c.scene_sort || "", source_a: c.source_a || "",
+        source_b: c.source_b || "", label: c.label || "", ...cfJoinEcho(c) });
+      cfModal.open = true;
+    }
+    function cfBody() {
+      const f = cfModal.form;
+      const en = !!f.join_enabled;
+      const body = { nickname: f.nickname, start_pattern: f.start_pattern,
+        end_pattern: f.end_pattern, key_pattern: f.key_pattern, scene_sort: f.scene_sort,
+        source_a: f.source_a, source_b: f.source_b, label: f.label };
+      CF_JOIN_KEYS.forEach(k => { body[k] = en ? (f[k] || "") : ""; });
+      return body;
+    }
+    async function saveCfConfig() {
+      cfModal.err = "";
+      if (!cfModal.form.nickname.trim()) { cfModal.err = "配置名称不能为空"; return; }
+      if (!String(cfModal.form.start_pattern || "").trim()) { cfModal.err = "段起始匹配式不能为空"; return; }
+      try {
+        await jpost("/api/custom-configs", cfBody());
+        cfModal.open = false; loadCfConfigs();
+        notify("自定义格式配置「" + cfModal.form.nickname.trim() + "」已保存");
+      } catch (e) { cfModal.err = "保存失败: " + e.message; }
+    }
+    async function deleteCfConfig(c) {
+      const ok = await askConfirm("删除自定义格式配置「" + c.nickname + "」？", { danger: true });
+      if (!ok) return;
+      try {
+        await api("/api/custom-configs?nickname=" + encodeURIComponent(c.nickname), { method: "DELETE" });
+        notify("已删除配置「" + c.nickname + "」"); loadCfConfigs();
+      } catch (e) { notify("删除失败: " + e.message, "err"); }
+    }
+    async function importCfConfigs(ev) {
+      const f = ev.target.files && ev.target.files[0];
+      if (!f) return;
+      try {
+        const text = await f.text();
+        let data;
+        try { data = JSON.parse(text); } catch (e) { throw new Error("JSON 解析失败: " + e.message); }
+        const r = await jpost("/api/custom-configs/import", Array.isArray(data) ? { configs: data } : data);
+        notify("自定义格式配置导入成功：导入 " + r.imported + " 条（共 " + r.total + " 条）");
+        loadCfConfigs();
+      } catch (e) { notify("导入失败: " + e.message, "err"); }
+      ev.target.value = "";
+    }
+
+    function cfMt950() {
+      cfModal.form.start_pattern = "^\\{1:"; cfModal.form.end_pattern = "^-\\}";
+      cfModal.form.key_pattern = ":20:(\\S+)";
+    }
+
     return { cfgQuery, configs, badLines, cfgErr, busy, loadConfigs, cfgPg, dups, dupMap,
              cfgLock,
+             cfConfigs, cfErr, cfBusy, loadCfConfigs, cfModal, newCfConfig, editCfConfig, cfMt950,
+             saveCfConfig, deleteCfConfig, importCfConfigs,
              confFiles, selFile, selFileInfo,
              fileModal, newConfFile, renameConfFile, saveConfFile, deleteConfFile, loadConfFiles,
              entryQuery, entryPick, entryOptions, pickEntry,
              saveAsModal, openSaveAs, saveAs,
              cfgModal, newConfig, editConfig, saveConfig, deleteConfig, configNicks, missCount,
+             modalNames, modalNamesInfo,
              addCondGroup, delCondGroup, moveCondGroup, addSub, delSub, moveSub,
              groups, grpErr, grpBusy, loadGroups, grpModal, newGroup, editGroup, saveGroup,
              deleteGroup, importGroups, fmtTime,
@@ -6012,7 +6596,7 @@ const ConfigManagePage = {
         <div v-else style="overflow-x:auto;">
           <table class="discard-table">
             <thead><tr><th>昵称</th><th>文件名通配</th><th>主键栏位</th><th>跳过栏位</th><th>分隔符</th>
-              <th>编码A/B</th><th>优先级</th><th>增量</th><th>来源文件</th><th style="width:130px;">操作</th></tr></thead>
+              <th>编码A/B</th><th>优先级</th><th>增量</th><th>关联补充</th><th>来源文件</th><th style="width:130px;">操作</th></tr></thead>
             <tbody>
               <tr v-for="(c, i) in cfgPg.paged" :key="c.nickname + '-' + c._source + '-' + c.line_no">
                 <td><b>{{ c.nickname }}</b></td>
@@ -6023,6 +6607,11 @@ const ConfigManagePage = {
                 <td>{{ c.encoding_a }} / {{ c.encoding_b }}</td>
                 <td>{{ c.pri_seq || '5' }}</td>
                 <td>{{ c.addmod || '—' }}</td>
+                <td :title="c.join_enabled ? ('命名规则：' + c.join_file_pattern + '；取数列：' + (c.join_fetch_seq || '—')) : ''">
+                  <template v-if="c.join_enabled">🔗 {{ c.join_label || c.join_file_pattern }}</template>
+                  <template v-else>—</template>
+                  <span v-if="c.trim_space" class="tag cond-badge" style="margin-left:4px;" title="去空格前处理已开启">去空格</span>
+                </td>
                 <td class="mono">{{ c._source }}<template v-if="c.line_no">:{{ c.line_no }}</template>
                   <span v-if="dupMap[c.nickname + '\u0000' + (c.file_glob || '*')]" class="miss-hint"
                         :title="'同（昵称+通配名）规则还存在于：' + dupMap[c.nickname + '\u0000' + (c.file_glob || '*')].filter(f => f !== c._source).join('、') + '。目录批次「全部配置」按来源文件优先级取本条生效'">⚠ 同名多文件</span></td>
@@ -6112,6 +6701,44 @@ const ConfigManagePage = {
       </div>
     </div>
 
+    <div class="card">
+      <div class="card-head">🧩 自定义格式对比配置（{{ cfConfigs.length }} 条 · 独立存储 custom_format_configs.jsonl）
+        <div class="head-actions">
+          <a class="mini-btn" href="/api/custom-configs/export" download title="导出全部自定义格式配置 JSON">⬇ 导出 JSON</a>
+          <label class="mini-btn" title="导入自定义格式配置 JSON（同名覆盖）" :class="{ 'btn-disabled': cfgLock.locked }" :disabled="cfgLock.locked">📥 导入 JSON<input type="file" accept=".json" style="display:none;" @change="importCfConfigs" :disabled="cfgLock.locked" /></label>
+          <button class="mini-btn" @click="loadCfConfigs" :disabled="cfBusy">↻ 刷新</button>
+          <button class="mini-btn" @click="newCfConfig" :disabled="cfgLock.locked">＋ 新增配置</button>
+        </div>
+      </div>
+      <div class="card-body">
+        <div class="error-box" v-if="cfErr">{{ cfErr }}</div>
+        <div class="empty" v-if="!cfConfigs.length">尚无自定义格式对比配置。可在「自定义格式对比」页提交时填写配置名称保存，或在此新增。</div>
+        <div v-else style="overflow-x:auto;">
+          <table class="discard-table">
+            <thead><tr><th>配置名称</th><th>段起始匹配式</th><th>段结束匹配式</th><th>主键提取式</th><th>场次排序</th><th>关联补充</th><th>保存时间</th><th style="width:130px;">操作</th></tr></thead>
+            <tbody>
+              <tr v-for="c in cfConfigs" :key="c.nickname">
+                <td><b>{{ c.nickname }}</b></td>
+                <td class="mono">{{ c.start_pattern }}</td>
+                <td class="mono">{{ c.end_pattern || '—' }}</td>
+                <td class="mono">{{ c.key_pattern || '—' }}</td>
+                <td class="mono">{{ c.scene_sort || '—' }}</td>
+                <td><template v-if="c.join_enabled">🔗 {{ c.join_label || c.join_file_pattern }}<span v-if="c.join_fetch_seq"> · 取数 {{ c.join_fetch_seq }}</span></template><template v-else>—</template><span v-if="c.trim_space"> · 去空格</span></td>
+                <td>{{ c.updated_at ? fmtTime(c.updated_at) : '—' }}</td>
+                <td>
+                  <button class="mini-btn" @click="editCfConfig(c)" :disabled="cfgLock.locked"
+                          :title="cfgLock.locked ? '配置已锁闭：修改不可用（只读）' : '修改该命名配置'">✏️ 修改</button>
+                  <button class="mini-btn" @click="deleteCfConfig(c)" :disabled="cfgLock.locked"
+                          :title="cfgLock.locked ? '配置已锁闭：删除不可用（只读）' : '删除该命名配置'">🗑 删除</button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="hint" style="margin:8px 0 0;">自定义格式对比（非传统结构化文本，如 MT950 报文）的命名配置：段起止/主键/场次排序/关联补充取数；在「自定义格式对比」页提交时可选择配置名称引用。</p>
+      </div>
+    </div>
+
     <!-- 配置 新增/修改 弹框 -->
     <div class="modal-mask" v-if="cfgModal.open" @click.self="cfgModal.open=false">
       <div class="modal">
@@ -6122,8 +6749,8 @@ const ConfigManagePage = {
             <div class="field"><label>昵称{{ cfgModal.mode === 'edit' ? '（修改=另存新配置，昵称不可改）' : '' }}</label>
               <input v-model="cfgModal.form.nickname" :disabled="cfgModal.mode==='edit'" /></div>
             <div class="field mono"><label>文件名通配</label><input v-model="cfgModal.form.file_glob" /></div>
-            <SeqField label="主键序列 KEYSEQ (1-based，留空 = 整行对比)" v-model="cfgModal.form.key_seq" placeholder="如 3/4/5" />
-            <SeqField label="跳过序列 OMITSEQ" v-model="cfgModal.form.omit_seq" placeholder="如 1/2/10" />
+            <SeqField label="主键序列 KEYSEQ (1-based，留空 = 整行对比)" v-model="cfgModal.form.key_seq" :column-names="modalNames" placeholder="如 3/4/5" />
+            <SeqField label="跳过序列 OMITSEQ" v-model="cfgModal.form.omit_seq" :column-names="modalNames" placeholder="如 1/2/10" />
             <div class="field mono"><label>分隔符</label><input v-model="cfgModal.form.delimiter" /></div>
             <div class="field mono"><label>尾部前缀</label><input v-model="cfgModal.form.trailer_prefix" /></div>
             <div class="field"><label>A 编码</label>
@@ -6146,6 +6773,33 @@ const ConfigManagePage = {
               </select></div>
             <div class="field" v-else><label>保存目标（写入规则所在文件，其他文件不受影响）</label>
               <input :value="cfgModal.form.target" disabled /></div>
+          </div>
+          <p class="hint" style="margin:6px 0 0;">ⓘ 列名提示（悬停主键 / 跳过序列旁的 ⓘ）：{{ modalNamesInfo }}</p>
+          <div class="join-form-box" style="margin-top:12px;">
+            <div class="jfb-head" style="margin-bottom:6px;">
+              <label style="display:inline-flex;align-items:center;gap:6px;font-weight:400;">
+                <input type="checkbox" v-model="cfgModal.form.trim_space" />去空格前处理（默认关）
+              </label>
+              <span class="hint">开启后比对与建键前去除栏位首尾空格，界面与导出仍展示原值</span>
+            </div>
+            <div class="jfb-head">🔗 文本连接对比 · 双向外联补充（可选）
+              <label style="display:inline-flex;align-items:center;gap:6px;margin-left:10px;font-weight:400;">
+                <input type="checkbox" v-model="cfgModal.form.join_enabled" />启用关联
+              </label>
+              <span class="hint">A、B 各自目录 + 命名规则链接外联文本，补充栏位原生追加在原文之后；外联差异只高亮不计入差异结论</span>
+            </div>
+            <div class="form-grid" v-if="cfgModal.form.join_enabled">
+              <div class="field mono"><label>关联键栏位（1-based；留空 = 默认主键）</label><input v-model="cfgModal.form.join_key_seq" placeholder="留空用主键，如 1" /></div>
+              <div class="field mono"><label>外联内键栏位（1-based；留空 = 不按内键过滤直接取首条）</label><input v-model="cfgModal.form.join_target_key_seq" placeholder="如 1" /></div>
+              <div class="field mono"><label>取数列（1-based，多列 / 分隔）</label><input v-model="cfgModal.form.join_fetch_seq" placeholder="如 4/5" /></div>
+              <div class="field mono"><label>命名规则模板（支持 {key}、* ? 通配、真 gzip 解压）</label><input v-model="cfgModal.form.join_file_pattern" placeholder="如 EXT_{key}.txt" spellcheck="false" /></div>
+              <div class="field"><label>外联目录 A（留空 = A 源文件所在目录）</label><input v-model="cfgModal.form.join_dir_a" placeholder="可空" spellcheck="false" /></div>
+              <div class="field"><label>外联目录 B（留空 = B 源文件所在目录）</label><input v-model="cfgModal.form.join_dir_b" placeholder="可空" spellcheck="false" /></div>
+              <div class="field"><label>补充区标签（可空）</label><input v-model="cfgModal.form.join_label" placeholder="如 客户信息" /></div>
+              <div class="field mono"><label>外联分隔符（留空默认源分隔符）</label><input v-model="cfgModal.form.join_delimiter" placeholder="留空默认源分隔符" /></div>
+              <div class="field"><label>外联编码（留空 = auto）</label><input v-model="cfgModal.form.join_encoding" placeholder="auto" /></div>
+              <div class="field mono"><label>外联尾部前缀（留空默认 |||||）</label><input v-model="cfgModal.form.join_trailer_prefix" placeholder="留空默认 |||||" /></div>
+            </div>
           </div>
           <!-- 条件对比组（[] 段）：行按条件首中路由；组内子规则（条件 → KEY/OMIT/IGN 覆盖顶层令牌）顺序首中生效；未命中走顶层默认规则 -->
           <div class="cond-groups-editor">
@@ -6288,11 +6942,103 @@ const ConfigManagePage = {
             <div class="field"><label>B 来源名称（可选）</label>
               <input v-model="tlModal.form.source_b" placeholder="默认 B" /></div>
           </div>
+          <div class="join-form-box" style="margin-top:10px;">
+            <div class="jfb-head">🔗 文本连接对比 · 双向外联补充（可选）
+              <label style="display:inline-flex;align-items:center;gap:6px;margin-left:10px;font-weight:400;">
+                <input type="checkbox" v-model="tlModal.form.join_enabled" />启用关联
+              </label>
+            </div>
+            <div class="form-grid" v-if="tlModal.form.join_enabled">
+              <div class="field mono"><label>命名规则模板（支持 {key}、* ? 通配）</label>
+                <input v-model="tlModal.form.join_file_pattern" placeholder="如 tl_{key}.txt" spellcheck="false" /></div>
+              <div class="field mono"><label>取数列（1-based，多列 / 分隔，必填）</label>
+                <input v-model="tlModal.form.join_fetch_seq" placeholder="如 2/3" /></div>
+              <div class="field mono"><label>外联内键栏位（1-based；留空 = 直接取首条）</label>
+                <input v-model="tlModal.form.join_target_key_seq" placeholder="如 1（可空）" /></div>
+              <div class="field"><label>外联目录 A（留空 = A 源文件所在目录）</label>
+                <input v-model="tlModal.form.join_dir_a" placeholder="可空" spellcheck="false" /></div>
+              <div class="field"><label>外联目录 B（留空 = B 源文件所在目录）</label>
+                <input v-model="tlModal.form.join_dir_b" placeholder="可空" spellcheck="false" /></div>
+              <div class="field"><label>补充区标签（可空）</label>
+                <input v-model="tlModal.form.join_label" placeholder="如 流水" /></div>
+              <div class="field mono"><label>外联分隔符（留空默认「 | 」）</label>
+                <input v-model="tlModal.form.join_delimiter" placeholder="留空默认 | " /></div>
+              <div class="field"><label>外联编码（留空 = auto）</label>
+                <input v-model="tlModal.form.join_encoding" placeholder="auto" /></div>
+              <div class="field mono"><label>外联尾部前缀（留空默认 |||||）</label>
+                <input v-model="tlModal.form.join_trailer_prefix" placeholder="留空默认 |||||" /></div>
+            </div>
+          </div>
           <div class="error-box" v-if="tlModal.err">{{ tlModal.err }}</div>
         </div>
         <div class="modal-foot">
           <button class="btn ghost" @click="tlModal.open=false">取消</button>
           <button class="btn primary" @click="saveTlConfig">保存</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 自定义格式对比配置 新增/修改 弹框（含关联补充取数） -->
+    <div class="modal-mask" v-if="cfModal.open" @click.self="cfModal.open=false">
+      <div class="modal">
+        <div class="modal-head">{{ cfModal.mode === 'new' ? '新增自定义格式对比配置' : '修改自定义格式对比配置「' + cfModal.form.nickname + '」' }}
+          <button class="modal-x" @click="cfModal.open=false">✕</button></div>
+        <div class="modal-body">
+          <div class="form-grid">
+            <div class="field"><label>配置名称（必填，唯一）</label>
+              <input v-model="cfModal.form.nickname" placeholder="如 MT950 对账标准配置" /></div>
+            <div class="field mono"><label>段起始匹配式（正则，必填）</label>
+              <div style="display:flex;gap:8px;">
+                <input v-model="cfModal.form.start_pattern" placeholder="如 ^\{1:" spellcheck="false" style="flex:1;" />
+                <button class="mini-btn" style="align-self:center;" @click="cfMt950" title="填入 MT950 报文示例">MT950 示例</button>
+              </div></div>
+            <div class="field mono"><label>段结束匹配式（可空 = 到下一段起始前）</label>
+              <input v-model="cfModal.form.end_pattern" placeholder="如 ^-\}" spellcheck="false" /></div>
+            <div class="field mono"><label>主键提取式（取捕获组 1；可空 = 段全文匹配）</label>
+              <input v-model="cfModal.form.key_pattern" placeholder="如 :20:(\S+)" spellcheck="false" /></div>
+            <div class="field mono"><label>场次排序（可空；行区间 1,21~36 或 /正则/；多组 ; 分隔）</label>
+              <input v-model="cfModal.form.scene_sort" placeholder="如 1,21~36 或 /[0-9]{9}/" spellcheck="false" /></div>
+            <div class="field"><label>批次标签（可空）</label><input v-model="cfModal.form.label" /></div>
+            <div class="field"><label>A 来源名称（可空）</label><input v-model="cfModal.form.source_a" placeholder="默认 A" /></div>
+            <div class="field"><label>B 来源名称（可空）</label><input v-model="cfModal.form.source_b" placeholder="默认 B" /></div>
+          </div>
+          <div class="join-form-box" style="margin-top:12px;">
+            <div class="jfb-head">🔗 文本连接对比 · 双向外联补充（可选）
+              <label style="display:inline-flex;align-items:center;gap:6px;margin-left:10px;font-weight:400;">
+                <input type="checkbox" v-model="cfModal.form.join_enabled" />启用关联
+              </label>
+              <span class="hint">A、B 两侧分别链接外联文本，补充内容作为段尾新行追加展示；差异只高亮不计入段状态与统计</span>
+            </div>
+            <div class="form-grid" v-if="cfModal.form.join_enabled">
+              <div class="field mono"><label>关联键提取式（正则取捕获组 1；留空 = 用段主键）</label>
+                <input v-model="cfModal.form.join_key_pattern" placeholder="如 :20:(\S+)；可空用段主键" spellcheck="false" /></div>
+              <div class="field mono"><label>:61 场次关联键提取式（可空 = 回退场次排序键）</label>
+                <input v-model="cfModal.form.join_scene61_key_pattern" placeholder="可空回退场排序键" spellcheck="false" /></div>
+              <div class="field mono"><label>命名规则模板（支持 {key}、* ? 通配、真 gzip 解压）</label>
+                <input v-model="cfModal.form.join_file_pattern" placeholder="如 REF_{key}.txt" spellcheck="false" /></div>
+              <div class="field mono"><label>取数列（外联文本 1-based，多列 / 分隔，必填）</label>
+                <input v-model="cfModal.form.join_fetch_seq" placeholder="如 2/3" /></div>
+              <div class="field mono"><label>外联内键栏位（1-based；留空 = 直接取首条记录）</label>
+                <input v-model="cfModal.form.join_target_key_seq" placeholder="如 1（可空）" /></div>
+              <div class="field"><label>外联目录 A（留空 = A 源文件所在目录）</label>
+                <input v-model="cfModal.form.join_dir_a" placeholder="可空" spellcheck="false" /></div>
+              <div class="field"><label>外联目录 B（留空 = B 源文件所在目录）</label>
+                <input v-model="cfModal.form.join_dir_b" placeholder="可空" spellcheck="false" /></div>
+              <div class="field"><label>补充区标签（可空）</label>
+                <input v-model="cfModal.form.join_label" placeholder="如 客户信息" /></div>
+              <div class="field mono"><label>外联分隔符（留空默认「 | 」）</label>
+                <input v-model="cfModal.form.join_delimiter" placeholder="留空默认  |  " /></div>
+              <div class="field"><label>外联编码（留空 = auto）</label>
+                <input v-model="cfModal.form.join_encoding" placeholder="auto" /></div>
+              <div class="field mono"><label>外联尾部前缀（留空默认 |||||）</label>
+                <input v-model="cfModal.form.join_trailer_prefix" placeholder="留空默认 |||||" /></div>
+            </div>
+          </div>
+          <div class="error-box" v-if="cfModal.err">{{ cfModal.err }}</div>
+        </div>
+        <div class="modal-foot">
+          <button class="btn ghost" @click="cfModal.open=false">取消</button>
+          <button class="btn primary" @click="saveCfConfig">保存</button>
         </div>
       </div>
     </div>
